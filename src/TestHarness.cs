@@ -1,0 +1,234 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using static ReadyZoom.Native;
+
+namespace ReadyZoom;
+
+/// <summary>
+/// Testing aids that run without the tray app (and without its single-instance lock):
+///   ReadyZoomAndRecord.exe --test-record seconds file.mp4 [region|screen|window] [mic] [nosound]
+///   ReadyZoomAndRecord.exe --test-scroll x y w h file.png      (scrolling capture of a screen area)
+/// Each writes a one-line result to "file.txt".
+/// </summary>
+internal static class TestHarness
+{
+    public static int Run(string[] args)
+    {
+        string report = args.Length > 2 ? args[^1] : Path.Combine(Path.GetTempPath(), "readyzoom-test");
+        try
+        {
+            return args[0] switch
+            {
+                "--test-record" => Record(args),
+                "--test-trim" => Trim(args),
+                "--test-ocr" => Ocr(args),
+                "--test-scroll" => Scroll(args),
+                "--test-winsnap" => WinSnap(args),
+                "--test-gif" => Gif(args),
+                "--test-webm" => Webm(args),
+                "--test-editors" => Editors(args),
+                "--test-update" => Update(args),
+                _ => 2,
+            };
+        }
+        catch (Exception ex)
+        {
+            Write(args.Length > 2 ? args[2] : report, "error: " + ex);
+            return 1;
+        }
+    }
+
+    static void Write(string path, string text)
+    {
+        try { File.WriteAllText(path + ".txt", text); } catch { }
+        Log.Write("test: " + text);
+    }
+
+    // --test-trim in.mp4 out.mp4 startSeconds endSeconds
+    static int Trim(string[] args)
+    {
+        string src = args[1], dst = args[2];
+        double start = double.Parse(args[3], System.Globalization.CultureInfo.InvariantCulture);
+        double end = double.Parse(args[4], System.Globalization.CultureInfo.InvariantCulture);
+        var t = System.Threading.Tasks.Task.Run(async () =>
+        {
+            var sf = await Windows.Storage.StorageFile.GetFileFromPathAsync(src);
+            var props = await sf.Properties.GetVideoPropertiesAsync();
+            var folder = await Windows.Storage.StorageFolder.GetFolderFromPathAsync(Path.GetDirectoryName(dst)!);
+            var df = await folder.CreateFileAsync(Path.GetFileName(dst), Windows.Storage.CreationCollisionOption.ReplaceExisting);
+            await VideoTrim.RunAsync(sf, df, TimeSpan.FromSeconds(start), TimeSpan.FromSeconds(end), null);
+            return $"ok source {props.Duration.TotalSeconds:0.00}s";
+        });
+        string r = t.GetAwaiter().GetResult();
+        Write(dst, r);
+        return r.StartsWith("ok") ? 0 : 1;
+    }
+
+    // --test-ocr picture.png out.txt
+    static int Ocr(string[] args)
+    {
+        var bmp = new System.Windows.Media.Imaging.BitmapImage();
+        bmp.BeginInit();
+        bmp.UriSource = new Uri(args[1]);
+        bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+        bmp.EndInit();
+        bmp.Freeze();
+        string? text = System.Threading.Tasks.Task.Run(() => Output.RecognizeTextAsync(bmp)).GetAwaiter().GetResult();
+        Write(args[2], text ?? "(no OCR engine)");
+        return text == null ? 1 : 0;
+    }
+
+    // --test-scroll out.png : opens its own long, scrollable window with a fixed header and captures it.
+    static int Scroll(string[] args)
+    {
+        string outPath = args[1];
+        var app = new System.Windows.Application { ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown };
+        int code = 1;
+        app.Startup += async (_, _) =>
+        {
+            try
+            {
+                var list = new System.Windows.Controls.StackPanel();
+                for (int i = 1; i <= 160; i++)
+                {
+                    var c = System.Windows.Media.Color.FromRgb((byte)(40 + i * 37 % 200), (byte)(60 + i * 53 % 180), (byte)(80 + i * 71 % 160));
+                    list.Children.Add(new System.Windows.Controls.Border
+                    {
+                        Height = 34, Background = new System.Windows.Media.SolidColorBrush(i % 2 == 0 ? System.Windows.Media.Colors.White : System.Windows.Media.Color.FromRgb(0xF2, 0xF4, 0xF8)),
+                        Child = new System.Windows.Controls.TextBlock { Text = $"Row {i}  —  the quick brown fox jumps over the lazy dog {i * 7919 % 1000}", FontSize = 16, Margin = new System.Windows.Thickness(12, 6, 0, 0),
+                            Foreground = new System.Windows.Media.SolidColorBrush(c) },
+                    });
+                }
+                var sv = new System.Windows.Controls.ScrollViewer { Content = list, VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Visible };
+                var dock = new System.Windows.Controls.DockPanel();
+                var header = new System.Windows.Controls.Border { Height = 48, Background = System.Windows.Media.Brushes.SteelBlue,
+                    Child = new System.Windows.Controls.TextBlock { Text = "Fixed header (should appear once)", Foreground = System.Windows.Media.Brushes.White, FontSize = 18, Margin = new System.Windows.Thickness(12) } };
+                System.Windows.Controls.DockPanel.SetDock(header, System.Windows.Controls.Dock.Top);
+                dock.Children.Add(header);
+                dock.Children.Add(sv);
+                var w = new System.Windows.Window { Title = "Ready Zoom and Record scroll test", Width = 700, Height = 520, Content = dock, Topmost = true, WindowStartupLocation = System.Windows.WindowStartupLocation.CenterScreen };
+                w.Show();
+                w.Activate();
+                await System.Threading.Tasks.Task.Delay(600);
+                var h = new System.Windows.Interop.WindowInteropHelper(w).Handle;
+                GetClientRect(h, out var cr);
+                var tl = new POINT(0, 0);
+                ClientToScreen(h, ref tl);
+                var area = new RECT(tl.X, tl.Y, tl.X + cr.Width, tl.Y + cr.Height);
+                var bmp = await ScrollCapture.RunAsync(area, h, true, 20000);
+                w.Close();
+                if (bmp != null)
+                {
+                    Output.Write(bmp, outPath, ImageFormat.Png, 100);
+                    Write(outPath, $"ok {bmp.PixelWidth}x{bmp.PixelHeight} from a {area.Width}x{area.Height} window");
+                    code = 0;
+                }
+                else Write(outPath, "no picture");
+            }
+            catch (Exception ex) { Write(outPath, "error: " + ex); }
+            app.Shutdown();
+        };
+        app.Run();
+        return code;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hwnd, ref POINT p);
+
+    // --test-winsnap out.png : the second window in the Alt+Tab order, through Windows Graphics Capture.
+    static int WinSnap(string[] args)
+    {
+        var wins = ScreenGrab.Windows(true);
+        var w = wins.FirstOrDefault(x => !x.Minimized);
+        if (w == null) { Write(args[1], "no windows"); return 1; }
+        var bmp = System.Threading.Tasks.Task.Run(() => ScreenGrab.WindowSnapshotAsync(w.Hwnd, false)).GetAwaiter().GetResult();
+        if (bmp == null) { Write(args[1], $"snapshot failed for '{w.Title}'"); return 1; }
+        Output.Write(bmp, args[1], ImageFormat.Png, 100);
+        Write(args[1], $"ok '{w.Title}' {bmp.PixelWidth}x{bmp.PixelHeight} (window list has {wins.Count})");
+        return 0;
+    }
+
+    static double D(string s) => double.Parse(s, System.Globalization.CultureInfo.InvariantCulture);
+
+    // --test-gif in.mp4 out.gif fps width colors dither(0/1) speed start end
+    static int Gif(string[] args)
+    {
+        var o = new GifOptions { Fps = int.Parse(args[3]), Width = int.Parse(args[4]), Colors = int.Parse(args[5]), Dither = args[6] == "1", Speed = D(args[7]) };
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int frames = GifExport.RunAsync(args[1], args[2], TimeSpan.FromSeconds(D(args[8])), TimeSpan.FromSeconds(D(args[9])), o, null, default).GetAwaiter().GetResult();
+        Write(args[2], $"ok {frames} frames, {new FileInfo(args[2]).Length / 1024} KB, {sw.Elapsed.TotalSeconds:0.0}s");
+        return 0;
+    }
+
+    // --test-webm in.mp4 out.webm height kbps targetMB audio(0/1) codec gpu(0/1) speed start end
+    static int Webm(string[] args)
+    {
+        string? ff = Ffmpeg.Find(new AppSettings());
+        if (ff == null) { Write(args[2], "no ffmpeg"); return 1; }
+        var o = new WebmOptions { Height = int.Parse(args[3]), BitrateKbps = int.Parse(args[4]), TargetMB = D(args[5]), Audio = args[6] == "1", Codec = args[7], Gpu = args[8] == "1", PlaybackSpeed = D(args[9]) };
+        if (o.Gpu && !Ffmpeg.QsvWorks(ff)) { Write(args[2], "quick sync not available"); return 1; }
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        double last = 0;
+        VideoInfo info;
+        using (var r = new MfReader(args[1])) info = new VideoInfo(r.Width, r.Height, 60, true, r.Duration);
+        var res = WebmExport.RunAsync(ff, args[1], args[2], TimeSpan.FromSeconds(D(args[10])), TimeSpan.FromSeconds(D(args[11])), info, o, v => last = v, null, default).GetAwaiter().GetResult();
+        Write(args[2], $"ok {res.Bytes / 1024} KB, {res.Width}x{res.Height} {res.Fps}fps {res.VideoKbps}k, {res.Attempts} tries, {sw.Elapsed.TotalSeconds:0.0}s, progress {last:0.00}");
+        return 0;
+    }
+
+    // --test-update fakeVersion out target.exe [apiUrl]
+    //   Pretends to be fakeVersion, asks GitHub (or apiUrl) for the newest release, downloads and checks its program, then
+    //   swaps it in for target.exe: a scratch copy, never the running program.
+    static int Update(string[] args)
+    {
+        Updates.FakeVersion = args[1];
+        if (args.Length > 4) Updates.ApiOverride = args[4];
+        string outp = args[2], target = args[3];
+        var u = Updates.LatestAsync().GetAwaiter().GetResult();
+        string line = $"latest {u.VersionText}, exe {(u.ExeUrl != null ? "yes" : "no")}, {u.ExeSize} bytes, sha256 {u.Sha256 ?? "none"}";
+        if (u.Version <= Updates.Current) { Write(outp, line + $"; not newer than {Updates.CurrentText}"); return 0; }
+        double last = 0;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        string file = Updates.DownloadAsync(u, new Progress<double>(v => last = v), default).GetAwaiter().GetResult();
+        string dl = $"downloaded and verified in {sw.Elapsed.TotalSeconds:0.0}s (progress {last:0.00})";
+        string? err = Updates.Install(file, target);
+        var fv = System.Diagnostics.FileVersionInfo.GetVersionInfo(target);
+        Write(outp, $"{line}; {dl}; install {err ?? "ok"}; target now {fv.ProductName} {fv.FileVersion}; " +
+                    $"old copy kept {File.Exists(Updates.OldCopyOf(target))}, cleaned up {Updates.CleanUp(target)}");
+        return 0;
+    }
+
+    // --test-editors out : the Open in list.
+    static int Editors(string[] args)
+    {
+        var list = EditorApps.Detect(new AppSettings());
+        Write(args[1], string.Join(Environment.NewLine, list.Select(e => $"{e.Name} | {(e.KnownEditor ? "editor" : e.Handler != null ? "windows" : "custom")} | {e.Exe}")));
+        return 0;
+    }
+
+    static int Record(string[] args)
+    {
+        int secs = int.Parse(args[1]);
+        string path = args[2];
+        string kind = args.Length > 3 ? args[3] : "screen";
+        var mon = Monitors.FromPoint(new POINT(1, 1));
+        RecordTarget target = kind switch
+        {
+            "region" => new RecordTarget { Kind = RecordKind.Region, Monitor = mon, Region = new RECT(mon.Bounds.Left + 101, mon.Bounds.Top + 101, mon.Bounds.Left + 1381, mon.Bounds.Top + 821) },
+            "window" => new RecordTarget { Kind = RecordKind.Window, Monitor = mon, Window = GetForegroundWindow() },
+            _ => new RecordTarget { Kind = RecordKind.Screen, Monitor = mon },
+        };
+        var opt = new RecordOptions { Fps = 60, SystemAudio = !args.Contains("nosound"), Microphone = args.Contains("mic") };
+        var rec = Recorder.StartAsync(target, opt, path).GetAwaiter().GetResult();
+        Thread.Sleep(secs * 1000 / 2);
+        rec.Pause();
+        Thread.Sleep(700);
+        rec.Resume();
+        Thread.Sleep(secs * 1000 / 2);
+        rec.Stop();
+        string? err = rec.Completion.GetAwaiter().GetResult();
+        Write(path, $"{(err == null ? "ok" : "failed: " + err)} {rec.Width}x{rec.Height} warning={rec.Warning ?? "none"}");
+        return err == null ? 0 : 1;
+    }
+}

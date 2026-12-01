@@ -1,0 +1,261 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace ReadyZoom;
+
+internal enum LiveView { FullScreen, Lens }
+internal enum LensShape { Rectangle, Circle }
+internal enum ColorFilter { None, Inverted, Grayscale }
+internal enum WheelModifier { CtrlAlt, CtrlShift, Ctrl, Off }
+internal enum Renderer { Gpu, Cpu }
+internal enum GpuChoice { Auto, PowerSaving, HighPerformance }
+internal enum DrawTool { Pen, Highlighter, Line, Arrow, Rectangle, Ellipse, Text, Pixelate, Eraser }
+internal enum ImageFormat { Png, Jpeg, Bmp, Tiff, Gif }
+internal enum AfterCapture { ShowMenu, Save, Copy, SaveAndCopy }
+internal enum RecordQuality { Standard, High, Maximum }
+
+/// <summary>An app the user added to the "Open in" list.</summary>
+internal sealed class EditorApp
+{
+    public string Name { get; set; } = "";
+    public string Path { get; set; } = "";
+    public string Arguments { get; set; } = "\"%1\"";
+}
+
+internal sealed class AppSettings
+{
+    public int SettingsVersion { get; set; } = CurrentVersion;
+    const int CurrentVersion = 4;
+
+    // ---- Still zoom (mode 1) ----
+    public double StillMaxZoom { get; set; } = StillCeiling;
+    public double StillStartZoom { get; set; } = 2.0;
+    public double StillZoomStep { get; set; } = 0.25;
+    public bool StillSmooth { get; set; } = true;
+    public bool StillPixelGrid { get; set; } = true;
+    public bool StillAnimate { get; set; } = true;
+    public bool StillToolbar { get; set; } = true;
+    public bool StillConfineCursor { get; set; } = true;
+    public bool StillTips { get; set; } = true;
+    public string SaveFolder { get; set; } = DefaultSaveFolder;
+    public DrawTool PenTool { get; set; } = DrawTool.Pen;
+    public string PenColor { get; set; } = "#FFE53935";
+    public double PenSize { get; set; } = 5;
+
+    // ---- Live zoom (mode 2) ----
+    public double LiveStartZoom { get; set; } = 2.0;
+    public bool LiveRemember { get; set; } = true;
+    public double LiveZoomStep { get; set; } = 0.25;
+    public int LensWidth { get; set; } = 520;
+    public int LensHeight { get; set; } = 320;
+    public LensShape LensShape { get; set; } = LensShape.Rectangle;
+    public bool LiveSmooth { get; set; } = true;
+    public bool LiveAnimate { get; set; } = true;
+    public ColorFilter LiveFilter { get; set; } = ColorFilter.None;
+    public WheelModifier LiveWheel { get; set; } = WheelModifier.CtrlAlt;
+    public bool LiveEscExits { get; set; } = true;
+    public bool LiveFollowMonitors { get; set; } = true;
+    public bool LiveShowLevel { get; set; } = true;
+
+    // ---- Screen capture ----
+    public ImageFormat CaptureFormat { get; set; } = ImageFormat.Png;
+    public int JpegQuality { get; set; } = 92;
+    public string FileNamePattern { get; set; } = "Ready Zoom and Record {date} {time}";
+    public AfterCapture AfterCapture { get; set; } = AfterCapture.ShowMenu;
+    public bool CaptureCursor { get; set; } = false;
+    public int CaptureDelay { get; set; } = 0;
+    public bool CaptureMagnifier { get; set; } = true;
+    public int[]? LastRegion { get; set; }
+    public bool ScrollToTopFirst { get; set; } = true;
+    public int ScrollMaxHeight { get; set; } = 30000;
+    public List<EditorApp> CustomEditors { get; set; } = new();
+    public List<string> HiddenEditors { get; set; } = new();
+
+    // ---- Screen recording ----
+    public string VideoFolder { get; set; } = DefaultVideoFolder;
+    public int RecordFps { get; set; } = 60;
+    public RecordQuality RecordQuality { get; set; } = RecordQuality.High;
+    public bool RecordSystemAudio { get; set; } = true;
+    public bool RecordMic { get; set; } = false;
+    public bool RecordCursor { get; set; } = true;
+    public bool RecordCountdown { get; set; } = true;
+    public bool RecordShowEditor { get; set; } = true;
+
+    // ---- Export: GIF ----
+    public int GifFps { get; set; } = 12;
+    public int GifWidth { get; set; } = 800;        // 0 = original
+    public int GifColors { get; set; } = 256;
+    public bool GifDither { get; set; } = false;
+    public bool GifLoop { get; set; } = true;
+    public double GifSpeed { get; set; } = 1.0;
+
+    // ---- Export: WebM (through ffmpeg) ----
+    public int WebmHeight { get; set; } = 0;        // 0 = original
+    public int WebmBitrate { get; set; } = -1;      // kbit/s; -1 automatic, best; -2 automatic, smaller
+    public double WebmTargetMB { get; set; } = 0;   // 0 = no limit
+    public bool WebmAudio { get; set; } = true;
+    public int WebmAudioKbps { get; set; } = 128;
+    public int WebmFps { get; set; } = 0;           // 0 = same as the recording
+    public string WebmCodec { get; set; } = "vp9";
+    public int WebmSpeed { get; set; } = 1;         // 0 fast, 1 balanced, 2 best
+    public bool WebmGpu { get; set; } = false;
+    public double WebmPlaybackSpeed { get; set; } = 1.0;
+    public string FfmpegPath { get; set; } = "";
+
+    // ---- Keyboard shortcuts ----
+    public string HotkeyStill { get; set; } = "Ctrl+Alt+1";
+    public string HotkeyLive { get; set; } = "Ctrl+Alt+2";
+    public string HotkeyLens { get; set; } = "Ctrl+Alt+3";
+    public string HotkeyZoomIn { get; set; } = "Ctrl+Alt+=";
+    public string HotkeyZoomOut { get; set; } = "Ctrl+Alt+-";
+    public string HotkeyRegion { get; set; } = "Ctrl+Alt+4";
+    public string HotkeyFullScreen { get; set; } = "Ctrl+Alt+5";
+    public string HotkeyWindow { get; set; } = "Ctrl+Alt+6";
+    public string HotkeyScroll { get; set; } = "Ctrl+Alt+7";
+    public string HotkeyRecord { get; set; } = "Ctrl+Alt+8";
+    public string HotkeyDraw { get; set; } = "Ctrl+Alt+9";
+    public string HotkeyCaptureMenu { get; set; } = "Ctrl+Alt+0";
+    public string HotkeyLastRegion { get; set; } = "";
+    public string HotkeyWindowList { get; set; } = "";
+    public string HotkeyWebPage { get; set; } = "";
+    public string HotkeyRecordWindow { get; set; } = "";
+    public string HotkeyRecordScreen { get; set; } = "";
+
+    // ---- Graphics ----
+    public Renderer Renderer { get; set; } = Renderer.Gpu;
+    public GpuChoice Gpu { get; set; } = GpuChoice.Auto;
+    public int LiveFps { get; set; } = 0;     // 0 = match the display
+
+    // ---- General ----
+    public bool StartWithWindows { get; set; } = false;
+    public bool StartInTray { get; set; } = false;
+    public bool MinimizeToTray { get; set; } = true;
+    public bool CloseToTray { get; set; } = true;
+    public bool TrayTipShown { get; set; } = false;
+
+    // ---- Updates ----
+    public bool CheckForUpdates { get; set; } = true;
+    public DateTime? LastUpdateCheck { get; set; }
+    public string SkipVersion { get; set; } = "";
+
+    /// <summary>16× is Windows Magnifier's top level too: each screen pixel becomes a clear 16 × 16 block.</summary>
+    public const double MinZoom = 1.5, StillCeiling = 16.0, LiveCeiling = 3.0;
+
+    public static string DefaultSaveFolder =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Ready Zoom and Record");
+    public static string DefaultVideoFolder =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Ready Zoom and Record");
+
+    public static string FilePath => Path.Combine(Log.Folder, "settings.json");
+
+    static readonly JsonSerializerOptions json = new()
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() },
+    };
+
+    /// <summary>Keeps every value inside the range the app supports.</summary>
+    public void Normalize()
+    {
+        if (SettingsVersion < 3)
+        {
+            // Earlier versions topped out at 5×; still zoom now goes on to pixel level (asked for in Dec 2026).
+            StillMaxZoom = StillCeiling;
+            SettingsVersion = 3;
+        }
+        if (SettingsVersion < 4)
+        {
+            // Renamed from Ready Zoom: the default folders and file names follow the new name.
+            string oldPictures = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), Rename.OldName);
+            string oldVideos = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), Rename.OldName);
+            if (SamePath(SaveFolder, oldPictures)) SaveFolder = Rename.MoveFolder(oldPictures, DefaultSaveFolder);
+            if (SamePath(VideoFolder, oldVideos)) VideoFolder = Rename.MoveFolder(oldVideos, DefaultVideoFolder);
+            if (FileNamePattern == Rename.OldName + " {date} {time}") FileNamePattern = "Ready Zoom and Record {date} {time}";
+            SettingsVersion = 4;
+        }
+        StillMaxZoom = Clamp(StillMaxZoom, MinZoom, StillCeiling);
+        StillStartZoom = Clamp(StillStartZoom, MinZoom, StillMaxZoom);
+        StillZoomStep = Clamp(StillZoomStep, 0.05, 1.0);
+        LiveStartZoom = Clamp(LiveStartZoom, MinZoom, LiveCeiling);
+        LiveZoomStep = Clamp(LiveZoomStep, 0.05, 0.5);
+        LensWidth = (int)Clamp(LensWidth, 160, 2000);
+        LensHeight = (int)Clamp(LensHeight, 100, 1400);
+        PenSize = Clamp(PenSize, 1, 40);
+        if (LiveFps < 0 || LiveFps > 500) LiveFps = 0;
+        if (string.IsNullOrWhiteSpace(SaveFolder)) SaveFolder = DefaultSaveFolder;
+        if (string.IsNullOrWhiteSpace(VideoFolder)) VideoFolder = DefaultVideoFolder;
+        if (string.IsNullOrWhiteSpace(FileNamePattern)) FileNamePattern = "Ready Zoom and Record {date} {time}";
+        JpegQuality = (int)Clamp(JpegQuality, 30, 100);
+        CaptureDelay = (int)Clamp(CaptureDelay, 0, 30);
+        ScrollMaxHeight = (int)Clamp(ScrollMaxHeight, 2000, 60000);
+        RecordFps = RecordFps >= 45 ? 60 : 30;
+        if (LastRegion is { Length: not 4 }) LastRegion = null;
+        GifFps = (int)Clamp(GifFps, 1, 50);
+        GifWidth = GifWidth <= 0 ? 0 : (int)Clamp(GifWidth, 64, 4096);
+        GifColors = (int)Clamp(GifColors, 2, 256);
+        GifSpeed = Clamp(GifSpeed, 0.25, 4);
+        WebmTargetMB = Clamp(WebmTargetMB, 0, 4096);
+        WebmAudioKbps = (int)Clamp(WebmAudioKbps, 32, 320);
+        WebmSpeed = (int)Clamp(WebmSpeed, 0, 2);
+        WebmPlaybackSpeed = Clamp(WebmPlaybackSpeed, 0.25, 4);
+        if (WebmCodec != "vp8") WebmCodec = "vp9";
+        FfmpegPath ??= "";
+        CustomEditors ??= new();
+        HiddenEditors ??= new();
+        PenColor ??= "#FFE53935";
+        HotkeyStill ??= ""; HotkeyLive ??= ""; HotkeyLens ??= ""; HotkeyZoomIn ??= ""; HotkeyZoomOut ??= "";
+        HotkeyRegion ??= ""; HotkeyFullScreen ??= ""; HotkeyWindow ??= ""; HotkeyScroll ??= ""; HotkeyRecord ??= "";
+        HotkeyDraw ??= ""; HotkeyCaptureMenu ??= ""; HotkeyLastRegion ??= ""; HotkeyWindowList ??= ""; HotkeyWebPage ??= "";
+        HotkeyRecordWindow ??= ""; HotkeyRecordScreen ??= "";
+    }
+
+    static bool SamePath(string? a, string b)
+    {
+        if (string.IsNullOrWhiteSpace(a)) return false;
+        try { return string.Equals(Path.GetFullPath(a).TrimEnd('\\'), Path.GetFullPath(b).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase); }
+        catch { return false; }
+    }
+
+    static double Clamp(double v, double lo, double hi) => double.IsNaN(v) ? lo : Math.Min(hi, Math.Max(lo, v));
+
+    public static AppSettings Load()
+    {
+        try
+        {
+            if (File.Exists(FilePath))
+            {
+                var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath), json);
+                if (s != null)
+                {
+                    // Files written before versions existed have no SettingsVersion: treat them as version 1.
+                    if (!File.ReadAllText(FilePath).Contains("\"SettingsVersion\"")) s.SettingsVersion = 1;
+                    s.Normalize();
+                    return s;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Error("settings load", ex);
+            try { File.Copy(FilePath, FilePath + ".bad", true); } catch { }
+        }
+        var d = new AppSettings();
+        d.Normalize();
+        return d;
+    }
+
+    public void Save()
+    {
+        try
+        {
+            Directory.CreateDirectory(Log.Folder);
+            string tmp = FilePath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(this, json));
+            File.Move(tmp, FilePath, true);
+        }
+        catch (Exception ex) { Log.Error("settings save", ex); }
+    }
+}

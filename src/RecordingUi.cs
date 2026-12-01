@@ -1,0 +1,599 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using Windows.Media.MediaProperties;
+using Windows.Media.Transcoding;
+using Windows.Storage;
+using static ReadyZoom.Native;
+using Path = System.IO.Path;
+
+namespace ReadyZoom;
+
+/// <summary>Helpers for small always-on-top windows that never show up in captures or recordings.</summary>
+internal static class Floating
+{
+    public static void Prepare(Window w, bool clickThrough)
+    {
+        w.WindowStyle = WindowStyle.None;
+        w.AllowsTransparency = true;
+        w.Background = Brushes.Transparent;
+        w.Topmost = true;
+        w.ShowInTaskbar = false;
+        w.ShowActivated = false;
+        w.ResizeMode = ResizeMode.NoResize;
+        w.SourceInitialized += (_, _) =>
+        {
+            var h = new WindowInteropHelper(w).Handle;
+            AddExStyle(h, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | (clickThrough ? WS_EX_TRANSPARENT : 0));
+            SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+            SetDwmInt(h, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+        };
+    }
+
+    public static void Place(Window w, int x, int y, int width = 0, int height = 0)
+    {
+        var h = new WindowInteropHelper(w).Handle;
+        SetWindowPos(h, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | (width == 0 ? SWP_NOSIZE : 0));
+    }
+}
+
+/// <summary>A dashed frame around the area being recorded (not part of the recording).</summary>
+internal sealed class RegionFrame : Window
+{
+    public RegionFrame(RECT area, double scale)
+    {
+        Floating.Prepare(this, true);
+        int pad = (int)Math.Ceiling(3 * scale);
+        Content = new Rectangle
+        {
+            Stroke = new SolidColorBrush(Color.FromRgb(0xE5, 0x39, 0x35)), StrokeThickness = 2, StrokeDashArray = new DoubleCollection { 4, 3 },
+        };
+        SourceInitialized += (_, _) => Floating.Place(this, area.Left - pad, area.Top - pad, area.Width + pad * 2, area.Height + pad * 2);
+    }
+}
+
+/// <summary>3, 2, 1 before recording starts. Esc cancels.</summary>
+internal static class Countdown
+{
+    public static async Task<bool> RunAsync(RECT area, int seconds)
+    {
+        var text = new TextBlock { FontSize = 72, FontWeight = FontWeights.Bold, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center };
+        var sub = new TextBlock { Text = "Recording starts…  Esc cancels", FontSize = 14, Foreground = Kit.DimText, HorizontalAlignment = HorizontalAlignment.Center };
+        var stack = new StackPanel { Margin = new Thickness(36, 14, 36, 18) };
+        stack.Children.Add(text);
+        stack.Children.Add(sub);
+        var w = new Window { SizeToContent = SizeToContent.WidthAndHeight, Content = new Border { Background = Kit.BarBrush, CornerRadius = new CornerRadius(18), Child = stack } };
+        Floating.Prepare(w, true);
+        w.ContentRendered += (_, _) =>
+        {
+            var h = new WindowInteropHelper(w).Handle;
+            GetWindowRect(h, out var r);
+            Floating.Place(w, area.Left + (area.Width - r.Width) / 2, area.Top + (area.Height - r.Height) / 2);
+        };
+        try
+        {
+            for (int n = seconds; n > 0; n--)
+            {
+                text.Text = n.ToString();
+                if (!w.IsVisible) w.Show();
+                for (int i = 0; i < 10; i++)
+                {
+                    await Task.Delay(100);
+                    if (KeyDown(VK_ESCAPE)) return false;
+                }
+            }
+            return true;
+        }
+        finally
+        {
+            w.Close();
+            await Task.Delay(60);         // let it leave the screen before the first frame
+        }
+    }
+}
+
+/// <summary>The bar shown while recording: time, pause, stop and discard.</summary>
+internal sealed class RecordingBar : Window
+{
+    public event Action? StopClicked, DiscardClicked;
+    readonly Recorder rec;
+    readonly TextBlock time = Kit.Label("0:00", 15);
+    readonly Ellipse dot = new() { Width = 12, Height = 12, Fill = new SolidColorBrush(Color.FromRgb(0xE5, 0x39, 0x35)), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 0) };
+    readonly TextBlock pauseGlyph = new() { Text = "", FontFamily = Kit.Glyphs, FontSize = 15, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+    readonly DispatcherTimer tick = new() { Interval = TimeSpan.FromMilliseconds(250) };
+
+    public RecordingBar(App app, Recorder rec, RECT area, MonitorInfo mon, string stopKey)
+    {
+        this.rec = rec;
+        Floating.Prepare(this, false);
+        SizeToContent = SizeToContent.WidthAndHeight;
+        time.MinWidth = 58;
+        time.FontWeight = FontWeights.SemiBold;
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        row.Children.Add(dot);
+        row.Children.Add(time);
+        row.Children.Add(Kit.Separator());
+        row.Children.Add(Kit.Button(pauseGlyph, "Pause or resume", TogglePause));
+        row.Children.Add(Kit.GlyphButton("", $"Stop and review ({stopKey})", () => StopClicked?.Invoke()));
+        row.Children.Add(Kit.GlyphButton("", "Throw this recording away", () => DiscardClicked?.Invoke()));
+        row.Children.Add(Kit.Separator());
+        var s = app.Settings;
+        row.Children.Add(Indicator("", s.RecordSystemAudio, s.RecordSystemAudio ? "Recording the computer's sound" : "Not recording the computer's sound"));
+        row.Children.Add(Indicator("", s.RecordMic, s.RecordMic ? "Recording the microphone" : "Not recording the microphone"));
+        row.Children.Add(Kit.Label($"  {rec.Width}×{rec.Height}", 12));
+        var bar = Kit.Bar(row);
+        bar.Padding = new Thickness(4, 4, 10, 4);
+        bar.MouseLeftButtonDown += (_, e) => { if (e.Source == bar || e.Source == row) try { DragMove(); } catch { } };
+        Content = bar;
+
+        ContentRendered += (_, _) =>
+        {
+            var h = new WindowInteropHelper(this).Handle;
+            GetWindowRect(h, out var r);
+            int x = Math.Clamp(area.Left + (area.Width - r.Width) / 2, mon.Work.Left + 4, mon.Work.Right - r.Width - 4);
+            int y = area.Top - r.Height - 12;
+            if (y < mon.Work.Top + 4) y = area.Bottom + 12;
+            if (y + r.Height > mon.Work.Bottom - 4) y = mon.Work.Top + 12;      // full screen: top of the screen, inside the recording but invisible to it
+            Floating.Place(this, x, y);
+        };
+        tick.Tick += (_, _) =>
+        {
+            var t = rec.Elapsed;
+            time.Text = t.TotalHours >= 1 ? t.ToString(@"h\:mm\:ss") : t.ToString(@"m\:ss");
+            dot.Opacity = rec.Paused ? (DateTime.Now.Millisecond < 500 ? 1 : 0.2) : 1;
+        };
+        tick.Start();
+        Closed += (_, _) => tick.Stop();
+    }
+
+    static Border Indicator(string glyph, bool on, string tip) => new()
+    {
+        Child = new TextBlock { Text = glyph, FontFamily = Kit.Glyphs, FontSize = 14, Foreground = on ? Brushes.White : Kit.EdgeBrush, VerticalAlignment = VerticalAlignment.Center },
+        ToolTip = tip, Padding = new Thickness(5, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center, Background = Brushes.Transparent,
+    };
+
+    public void TogglePause()
+    {
+        if (rec.Paused) rec.Resume(); else rec.Pause();
+        pauseGlyph.Text = rec.Paused ? "" : "";
+    }
+}
+
+/// <summary>After recording: watch it, trim the start and end if wanted, and save.</summary>
+internal sealed class RecordingWindow : Window
+{
+    readonly App app;
+    readonly string file;
+    readonly string? title;
+    readonly MediaElement player = new() { LoadedBehavior = MediaState.Manual, UnloadedBehavior = MediaState.Manual, ScrubbingEnabled = true, Stretch = Stretch.Uniform };
+    readonly TrimBar trim = new();
+    readonly TextBlock timeText = new() { FontSize = 13, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 10, 0) };
+    readonly TextBlock status = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+    readonly TextBlock playGlyph = new() { Text = "", FontFamily = Kit.Glyphs, FontSize = 16 };
+    readonly ProgressBar progress = new() { Height = 4, Visibility = Visibility.Collapsed, Margin = new Thickness(0, 6, 0, 0) };
+    readonly DispatcherTimer tick = new() { Interval = TimeSpan.FromMilliseconds(40) };
+    readonly StackPanel buttons = new() { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+    TimeSpan duration;
+    bool playing, saved, busy, exported;
+    readonly VideoInfo video;
+
+    public RecordingWindow(App app, string file, string info, string? title, VideoInfo video)
+    {
+        this.app = app;
+        this.file = file;
+        this.title = title;
+        this.video = video;
+        Title = "Ready Zoom and Record recording";
+        ThemeMode = ThemeMode.System;
+        if (app.WindowIcon != null) Icon = app.WindowIcon;
+        Width = 900; Height = 640; MinWidth = 640; MinHeight = 440;
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+
+        var root = new DockPanel { Margin = new Thickness(18, 12, 18, 14) };
+        var head = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
+        head.Children.Add(new TextBlock { Text = "Recording", FontSize = 18, FontWeight = FontWeights.SemiBold });
+        var sub = new TextBlock { Text = "   " + info, FontSize = 13, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 2) };
+        sub.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+        head.Children.Add(sub);
+        DockPanel.SetDock(head, Dock.Top);
+        root.Children.Add(head);
+
+        // bottom: trim bar, controls, buttons
+        var bottom = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+        var controls = new DockPanel();
+        var play = new Button { Content = playGlyph, Padding = new Thickness(12, 6, 12, 6), ToolTip = "Play or pause (Space)" };
+        play.Click += (_, _) => TogglePlay();
+        DockPanel.SetDock(play, Dock.Left);
+        controls.Children.Add(play);
+        DockPanel.SetDock(timeText, Dock.Left);
+        controls.Children.Add(timeText);
+        var trimHelp = new TextBlock { Text = "Drag the ends of the bar to trim  ·  I / O set start / end at the playhead", FontSize = 12, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
+        trimHelp.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+        controls.Children.Add(trimHelp);
+        bottom.Children.Add(trim);
+        bottom.Children.Add(controls);
+        bottom.Children.Add(progress);
+
+        var foot = new DockPanel { Margin = new Thickness(0, 12, 0, 0) };
+        Button B(string text, Func<Task> a, bool accent = false)
+        {
+            var b = new Button { Content = text, Padding = new Thickness(16, 6, 16, 6), Margin = new Thickness(8, 0, 0, 0) };
+            if (accent && TryFindResource("AccentButtonStyle") is Style st) b.Style = st;
+            b.Click += async (_, _) => { if (!busy) await RunAsync(a); };
+            return b;
+        }
+        buttons.Children.Add(B("Discard", () => { Discard(); return Task.CompletedTask; }));
+        buttons.Children.Add(B("Open in player", () => { Process.Start(new ProcessStartInfo(file) { UseShellExecute = true }); return Task.CompletedTask; }));
+        buttons.Children.Add(B("Copy file", CopyFileAsync));
+        var export = B("GIF / WebM  ▾", () => Task.CompletedTask);
+        export.ToolTip = "Save the kept part as an animated GIF or a WebM video";
+        export.Click += (_, _) =>
+        {
+            if (busy) return;
+            var menu = new ContextMenu { PlacementTarget = export, Placement = System.Windows.Controls.Primitives.PlacementMode.Top };
+            var g = new MenuItem { Header = "Animated GIF…" };
+            g.Click += (_, _) => Export(ExportKind.Gif);
+            var w = new MenuItem { Header = "WebM video…" };
+            w.Click += (_, _) => Export(ExportKind.Webm);
+            menu.Items.Add(g);
+            menu.Items.Add(w);
+            menu.IsOpen = true;
+        };
+        buttons.Children.Add(export);
+        buttons.Children.Add(B("Save as…", SaveAsAsync));
+        buttons.Children.Add(B("Save", () => SaveAsync(null), accent: true));
+        DockPanel.SetDock(buttons, Dock.Right);
+        foot.Children.Add(buttons);
+        status.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+        status.Text = $"Saves to {app.Settings.VideoFolder}";
+        foot.Children.Add(status);
+        bottom.Children.Add(foot);
+        DockPanel.SetDock(bottom, Dock.Bottom);
+        root.Children.Add(bottom);
+
+        var screen = new Border { Background = Brushes.Black, CornerRadius = new CornerRadius(6), Child = player, ClipToBounds = true };
+        root.Children.Add(screen);
+        Content = root;
+
+        player.Source = new Uri(file);
+        player.MediaOpened += (_, _) =>
+        {
+            duration = player.NaturalDuration.HasTimeSpan ? player.NaturalDuration.TimeSpan : TimeSpan.Zero;
+            trim.Duration = duration.TotalSeconds;
+            trim.Start = 0; trim.End = duration.TotalSeconds;
+            player.Pause();
+            player.Position = TimeSpan.Zero;
+            UpdateTime();
+        };
+        player.MediaEnded += (_, _) => { SetPlaying(false); player.Position = TimeSpan.FromSeconds(trim.Start); };
+        player.MediaFailed += (_, e) => status.Text = "This PC can't preview the video here: " + e.ErrorException?.Message + " (saving still works).";
+        player.Play();                     // loads the first frame
+        trim.Seek += t => { player.Position = TimeSpan.FromSeconds(t); UpdateTime(); };
+        trim.RangeChanged += UpdateTime;
+        tick.Tick += (_, _) =>
+        {
+            if (playing && player.Position.TotalSeconds >= trim.End) { SetPlaying(false); player.Position = TimeSpan.FromSeconds(trim.End); }
+            UpdateTime();
+        };
+        tick.Start();
+        PreviewKeyDown += OnKey;
+        Closing += OnClosing;
+        Closed += (_, _) => { tick.Stop(); player.Close(); TryDelete(); };
+    }
+
+    bool Trimmed => duration > TimeSpan.Zero && (trim.Start > 0.05 || trim.End < duration.TotalSeconds - 0.05);
+
+    static string Fmt(double s) => TimeSpan.FromSeconds(Math.Max(0, s)).ToString(s >= 3600 ? @"h\:mm\:ss\.f" : @"m\:ss\.f");
+
+    void UpdateTime()
+    {
+        trim.Position = player.Position.TotalSeconds;
+        timeText.Text = $"{Fmt(player.Position.TotalSeconds)} / {Fmt(duration.TotalSeconds)}" +
+                        (Trimmed ? $"   ·   keeping {Fmt(trim.Start)} – {Fmt(trim.End)} ({Fmt(trim.End - trim.Start)})" : "");
+    }
+
+    void SetPlaying(bool on)
+    {
+        playing = on;
+        playGlyph.Text = on ? "" : "";
+        if (on) player.Play(); else player.Pause();
+    }
+
+    void TogglePlay()
+    {
+        if (!playing)
+        {
+            double p = player.Position.TotalSeconds;
+            if (p < trim.Start || p >= trim.End - 0.05) player.Position = TimeSpan.FromSeconds(trim.Start);
+        }
+        SetPlaying(!playing);
+    }
+
+    void OnKey(object sender, KeyEventArgs e)
+    {
+        if (busy) return;
+        bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+        switch (e.Key)
+        {
+            case Key.Space: TogglePlay(); break;
+            case Key.I: trim.Start = Math.Min(player.Position.TotalSeconds, trim.End - 0.2); UpdateTime(); break;
+            case Key.O: trim.End = Math.Max(player.Position.TotalSeconds, trim.Start + 0.2); UpdateTime(); break;
+            case Key.Home: player.Position = TimeSpan.FromSeconds(trim.Start); UpdateTime(); break;
+            case Key.End: player.Position = TimeSpan.FromSeconds(trim.End); UpdateTime(); break;
+            case Key.Left: player.Position -= TimeSpan.FromSeconds(ctrl ? 1 : 1 / 30.0); UpdateTime(); break;
+            case Key.Right: player.Position += TimeSpan.FromSeconds(ctrl ? 1 : 1 / 30.0); UpdateTime(); break;
+            case Key.S when ctrl: _ = RunAsync(() => SaveAsync(null)); break;
+            case Key.Escape: Close(); break;
+            default: return;
+        }
+        e.Handled = true;
+    }
+
+    async Task RunAsync(Func<Task> a)
+    {
+        try { await a(); }
+        catch (Exception ex) { Log.Error("recording action", ex); status.Text = "That didn't work: " + ex.Message; }
+    }
+
+    /// <summary>Writes the (trimmed) video to <paramref name="dest"/>.</summary>
+    async Task ProduceAsync(string dest)
+    {
+        busy = true;
+        SetPlaying(false);
+        buttons.IsEnabled = false;
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            if (!Trimmed) { File.Copy(file, dest, true); return; }
+            status.Text = "Trimming…";
+            progress.Visibility = Visibility.Visible;
+            progress.Value = 0;
+            var src = await StorageFile.GetFileFromPathAsync(file);
+            var folder = await StorageFolder.GetFolderFromPathAsync(Path.GetDirectoryName(dest)!);
+            var dst = await folder.CreateFileAsync(Path.GetFileName(dest), CreationCollisionOption.ReplaceExisting);
+            await VideoTrim.RunAsync(src, dst, TimeSpan.FromSeconds(trim.Start), TimeSpan.FromSeconds(trim.End),
+                pct => Dispatcher.BeginInvoke(() => progress.Value = pct));
+        }
+        finally
+        {
+            busy = false;
+            buttons.IsEnabled = true;
+            progress.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    string DefaultName() => Output.MakeName(app.Settings.FileNamePattern, "Recording", title, ".mp4");
+
+    async Task SaveAsync(string? path)
+    {
+        string folder = app.Settings.VideoFolder;
+        path ??= Unique(Path.Combine(folder, DefaultName()));
+        await ProduceAsync(path);
+        saved = true;
+        app.NotifySaved(path);
+        Close();
+    }
+
+    async Task SaveAsAsync()
+    {
+        Directory.CreateDirectory(app.Settings.VideoFolder);
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "Save recording", InitialDirectory = app.Settings.VideoFolder, FileName = DefaultName(),
+            Filter = "MP4 video|*.mp4", DefaultExt = ".mp4", AddExtension = true,
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        await SaveAsync(dlg.FileName);
+    }
+
+    async Task CopyFileAsync()
+    {
+        string path = file;
+        if (Trimmed)
+        {
+            path = Path.Combine(Path.GetDirectoryName(file)!, Path.GetFileNameWithoutExtension(file) + " (trimmed).mp4");
+            await ProduceAsync(path);
+        }
+        var list = new System.Collections.Specialized.StringCollection { path };
+        Clipboard.SetFileDropList(list);
+        status.Text = "Copied the video file. Paste it into a folder, chat or email.";
+    }
+
+    static string Unique(string path)
+    {
+        string dir = Path.GetDirectoryName(path)!, stem = Path.GetFileNameWithoutExtension(path), ext = Path.GetExtension(path);
+        for (int n = 2; File.Exists(path); n++) path = Path.Combine(dir, $"{stem} ({n}){ext}");
+        return path;
+    }
+
+    /// <summary>Saves the kept part (between the trim handles) as a GIF or WebM.</summary>
+    void Export(ExportKind kind)
+    {
+        SetPlaying(false);
+        var start = TimeSpan.FromSeconds(trim.Start);
+        var length = duration > TimeSpan.Zero ? duration : video.Duration;
+        if (length <= TimeSpan.Zero)
+        {
+            // The player hasn't said how long it is (yet): ask the file.
+            try { using var r = new MfReader(file); length = r.Duration; } catch (Exception ex) { Log.Error("recording length", ex); }
+        }
+        var end = duration > TimeSpan.Zero ? TimeSpan.FromSeconds(trim.End) : length;
+        var info = video with { Duration = length };
+        if (end <= start) { start = TimeSpan.Zero; end = length; }
+        var dlg = new ExportDialog(app, kind, file, info, start, end, title) { Owner = this };
+        if (dlg.ShowDialog() == true)
+        {
+            exported = true;
+            status.Text = kind == ExportKind.Gif ? "GIF saved. Save keeps the MP4 as well." : "WebM saved. Save keeps the MP4 as well.";
+        }
+    }
+
+    void Discard()
+    {
+        if (MessageBox.Show(this, "Throw this recording away?", "Ready Zoom and Record", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
+        saved = true;          // nothing to keep
+        Close();
+    }
+
+    void OnClosing(object? sender, CancelEventArgs e)
+    {
+        if (busy) { e.Cancel = true; return; }
+        if (saved) return;
+        if (app.Exiting)
+        {
+            // Quitting the app: keep the recording rather than lose it.
+            try
+            {
+                Directory.CreateDirectory(app.Settings.VideoFolder);
+                string path = Unique(Path.Combine(app.Settings.VideoFolder, DefaultName()));
+                File.Copy(file, path);
+                saved = true;
+            }
+            catch (Exception ex) { Log.Error("save on exit", ex); }
+            return;
+        }
+        var r = MessageBox.Show(this, exported ? "Keep the MP4 recording too (you already saved a GIF or WebM)?" : "Save this recording before closing?",
+            "Ready Zoom and Record", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+        if (r == MessageBoxResult.Cancel) { e.Cancel = true; return; }
+        if (r == MessageBoxResult.Yes)
+        {
+            // Save once this close has been called off: saving closes the window, which can't happen inside Closing.
+            e.Cancel = true;
+            Dispatcher.BeginInvoke(() => _ = RunAsync(() => SaveAsync(null)));
+        }
+    }
+
+    /// <summary>Removes the temporary video. The player lets go of the file a moment after closing, so keep trying briefly.</summary>
+    void TryDelete()
+    {
+        string trimmed = Path.Combine(Path.GetDirectoryName(file)!, Path.GetFileNameWithoutExtension(file) + " (trimmed).mp4");
+        _ = Task.Run(async () =>
+        {
+            for (int i = 0; i < 20; i++)
+            {
+                bool left = false;
+                foreach (var f in new[] { file, trimmed })
+                {
+                    try { if (File.Exists(f)) File.Delete(f); }
+                    catch { left = true; }
+                }
+                if (!left) return;
+                await Task.Delay(500);
+            }
+            Log.Write($"Could not remove the temporary recording {file}.");
+        });
+    }
+}
+
+/// <summary>Cuts a video down to [start, end] with Windows' (hardware) transcoder.</summary>
+internal static class VideoTrim
+{
+    public static async Task RunAsync(StorageFile src, StorageFile dst, TimeSpan start, TimeSpan end, Action<double>? progress)
+    {
+        // Same picture settings as the recording; the sound spelled out (a profile copied from the file can
+        // produce a few broken AAC packets right at the cut).
+        var from = await MediaEncodingProfile.CreateFromFileAsync(src);
+        var profile = MediaEncodingProfile.CreateMp4(VideoEncodingQuality.HD1080p);
+        profile.Video = from.Video;
+        profile.Audio = from.Audio == null ? null : AudioEncodingProperties.CreateAac(AudioCapture.Rate, 2, 160000);
+        var t = new MediaTranscoder
+        {
+            HardwareAccelerationEnabled = true,
+            TrimStartTime = start,
+            TrimStopTime = end,            // where the kept part ends (a time in the source, not an amount to cut)
+        };
+        var prep = await t.PrepareFileTranscodeAsync(src, dst, profile);
+        if (!prep.CanTranscode) throw new InvalidOperationException($"Windows couldn't trim this video ({prep.FailureReason}).");
+        var op = prep.TranscodeAsync();
+        if (progress != null) op.Progress = (_, pct) => progress(pct);
+        await op;
+    }
+}
+
+/// <summary>A timeline with a draggable start and end (the part to keep) and the playhead.</summary>
+internal sealed class TrimBar : FrameworkElement
+{
+    public double Duration { get; set; }
+    double start, end, position;
+    public double Start { get => start; set { start = Math.Clamp(value, 0, Math.Max(0, end - 0.1)); InvalidateVisual(); RangeChanged?.Invoke(); } }
+    public double End { get => end; set { end = Math.Clamp(value, start + 0.1, Duration); InvalidateVisual(); RangeChanged?.Invoke(); } }
+    public double Position { get => position; set { position = value; InvalidateVisual(); } }
+    public event Action<double>? Seek;
+    public event Action? RangeChanged;
+    int dragging;            // 0 none, 1 start, 2 end, 3 playhead
+
+    static readonly Brush Track = new SolidColorBrush(Color.FromArgb(0x40, 0x80, 0x80, 0x80));
+    static readonly Brush Keep = new SolidColorBrush(Color.FromArgb(0x70, 0x2F, 0x6F, 0xE0));
+    static readonly Brush Handle = new SolidColorBrush(Color.FromRgb(0x2F, 0x6F, 0xE0));
+    static readonly Pen Head = new(Brushes.White, 2);
+
+    public TrimBar()
+    {
+        Height = 44;
+        Margin = new Thickness(0, 0, 0, 8);
+        Cursor = Cursors.Hand;
+        ToolTip = "Drag the blue ends to trim; click to jump";
+    }
+
+    double X(double t) => Duration <= 0 ? 0 : 8 + (ActualWidth - 16) * t / Duration;
+    double T(double x) => Duration <= 0 ? 0 : Math.Clamp((x - 8) / (ActualWidth - 16) * Duration, 0, Duration);
+
+    protected override void OnRender(DrawingContext dc)
+    {
+        double w = ActualWidth, h = ActualHeight;
+        dc.DrawRoundedRectangle(Track, null, new Rect(8, 10, Math.Max(0, w - 16), h - 20), 4, 4);
+        if (Duration <= 0) return;
+        double a = X(start), b = X(end);
+        dc.DrawRectangle(Keep, null, new Rect(a, 10, Math.Max(0, b - a), h - 20));
+        dc.DrawRoundedRectangle(Handle, null, new Rect(a - 5, 4, 10, h - 8), 3, 3);
+        dc.DrawRoundedRectangle(Handle, null, new Rect(b - 5, 4, 10, h - 8), 3, 3);
+        double p = X(position);
+        dc.DrawLine(Head, new Point(p, 2), new Point(p, h - 2));
+    }
+
+    protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
+    {
+        double x = e.GetPosition(this).X;
+        dragging = Math.Abs(x - X(start)) < 10 ? 1 : Math.Abs(x - X(end)) < 10 ? 2 : 3;
+        CaptureMouse();
+        Move(x);
+        e.Handled = true;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        if (dragging != 0) Move(e.GetPosition(this).X);
+        else
+        {
+            double x = e.GetPosition(this).X;
+            Cursor = Math.Abs(x - X(start)) < 10 || Math.Abs(x - X(end)) < 10 ? Cursors.SizeWE : Cursors.Hand;
+        }
+    }
+
+    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
+    {
+        dragging = 0;
+        ReleaseMouseCapture();
+    }
+
+    void Move(double x)
+    {
+        double t = T(x);
+        switch (dragging)
+        {
+            case 1: Start = t; Seek?.Invoke(start); break;
+            case 2: End = t; Seek?.Invoke(end); break;
+            case 3: Seek?.Invoke(t); break;
+        }
+    }
+}

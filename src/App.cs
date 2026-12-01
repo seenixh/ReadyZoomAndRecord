@@ -1,0 +1,781 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using static ReadyZoom.Native;
+
+namespace ReadyZoom;
+
+internal sealed class App : Application
+{
+    public const string MessageWindowTitle = "ReadyZoomAndRecord.Messages.v1";
+    const int HK_STILL = 1, HK_LIVE = 2, HK_LENS = 3, HK_IN = 4, HK_OUT = 5, HK_ESC = 6,
+              HK_REGION = 7, HK_FULL = 8, HK_WINDOW = 9, HK_SCROLL = 10, HK_RECORD = 11, HK_DRAW = 12, HK_MENU = 13,
+              HK_LAST = 14, HK_LIST = 15, HK_WEB = 16, HK_REC_WINDOW = 17, HK_REC_SCREEN = 18;
+
+    public AppSettings Settings { get; private set; } = AppSettings.Load();
+    public ImageSource? WindowIcon { get; private set; }
+    public bool HotkeysPaused { get; private set; }
+    public bool Exiting { get; private set; }
+    /// <summary>Why a shortcut could not be registered, by setting name (missing or null = fine).</summary>
+    public Dictionary<string, string?> HotkeyErrors { get; } = new();
+    public event Action? HotkeysChanged;
+    public event Action? LiveStateChanged;
+
+    readonly string[] args;
+    HwndSource? messages;
+    HotkeyManager? hotkeys;
+    TrayIcon? tray;
+    LevelOsd? osd;
+    SettingsWindow? settingsWindow;
+    readonly DispatcherTimer saveTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
+    bool hotkeysSuspended, busy;
+
+    Recorder? recorder;
+    RecordingBar? recBar;
+    RegionFrame? recFrame;
+    bool discardRecording;
+    public bool IsRecording => recorder != null;
+    public bool RecordingPaused => recorder?.Paused == true;
+
+    public App(string[] args)
+    {
+        this.args = args;
+        ShutdownMode = ShutdownMode.OnExplicitShutdown;
+    }
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+        DispatcherUnhandledException += (_, ex) =>
+        {
+            Log.Error("unhandled", ex.Exception);
+            ClipCursorNone(IntPtr.Zero);
+            ex.Handled = true;
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, ex) => { Log.Write("fatal: " + ex.ExceptionObject); ClipCursorNone(IntPtr.Zero); };
+        TaskScheduler.UnobservedTaskException += (_, ex) => { Log.Error("task", ex.Exception); ex.SetObserved(); };
+
+        if (Settings.Renderer == Renderer.Cpu) RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+        WindowIcon = LoadWindowIcon();
+        saveTimer.Tick += (_, _) => { saveTimer.Stop(); Settings.Save(); };
+
+        messages = new HwndSource(new HwndSourceParameters(MessageWindowTitle) { ParentWindow = HWND_MESSAGE, WindowStyle = 0 });
+        messages.AddHook(MessageHook);
+        hotkeys = new HotkeyManager(messages.Handle);
+        osd = new LevelOsd();
+        tray = new TrayIcon(this);
+        RegisterHotkeys();
+        Rename.RemoveOldEntries();
+        AutoStart.Apply(Settings.StartWithWindows);
+        GpuInfo.ApplyPreference(Settings.Gpu);
+        Settings.Save();          // keeps any moves made while loading (e.g. folders renamed with the app)
+        _ = Task.Run(() =>
+        {
+            // Unsaved temporary recordings older than three days.
+            try
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "Ready Zoom and Record");
+                if (Directory.Exists(dir))
+                    foreach (var f in Directory.EnumerateFiles(dir, "Recording *.mp4"))
+                        if (File.GetLastWriteTime(f) < DateTime.Now.AddDays(-3)) try { File.Delete(f); } catch { }
+            }
+            catch { }
+        });
+
+        bool trayStart = args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase));
+        bool updated = args.Any(a => a.Equals("--updated", StringComparison.OrdinalIgnoreCase));
+        CleanUpAfterUpdate();
+        StartUpdateChecks();
+        string? cmd = Program.CommandFrom(args);
+        if (updated) tray?.ShowTip("Updated", $"Ready Zoom and Record is now version {Updates.CurrentText}.", () => ShowSettings("Updates"));
+        else if (cmd != null) RunCommand(cmd);
+        else if (!trayStart && !Settings.StartInTray) ShowSettings();
+        else if (!trayStart && !Settings.TrayTipShown) TrayTip();
+    }
+
+    // ------------------------------------------------------------------ updates
+
+    /// <summary>A newer release found by a background check (null when none, or not checked yet).</summary>
+    public UpdateInfo? AvailableUpdate { get; private set; }
+    public event Action? UpdateFound;
+    readonly DispatcherTimer updateTimer = new();
+
+    /// <summary>The copy an update replaced goes once it has closed.</summary>
+    void CleanUpAfterUpdate()
+    {
+        string exe = Environment.ProcessPath ?? "";
+        if (exe.Length == 0 || Updates.CleanUp(exe)) return;
+        int tries = 0;
+        var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        t.Tick += (_, _) => { if (Updates.CleanUp(exe) || ++tries >= 30) t.Stop(); };
+        t.Start();
+    }
+
+    /// <summary>Checks GitHub about once a day (if allowed), quietly; a tray message says when there's something new.</summary>
+    void StartUpdateChecks()
+    {
+        updateTimer.Interval = TimeSpan.FromSeconds(30);
+        updateTimer.Tick += async (_, _) =>
+        {
+            updateTimer.Interval = TimeSpan.FromHours(3);
+            if (!Settings.CheckForUpdates) return;
+            if (Settings.LastUpdateCheck is DateTime last && DateTime.Now - last < TimeSpan.FromHours(20)) return;
+            await CheckForUpdatesAsync(quiet: true);
+        };
+        updateTimer.Start();
+    }
+
+    /// <summary>Asks GitHub for the newest release. Returns it (newer or not); quiet checks swallow errors.</summary>
+    public async Task<UpdateInfo?> CheckForUpdatesAsync(bool quiet)
+    {
+        try
+        {
+            var u = await Updates.LatestAsync();
+            Settings.LastUpdateCheck = DateTime.Now;
+            SaveSoon();
+            if (u.Version > Updates.Current)
+            {
+                AvailableUpdate = u;
+                UpdateFound?.Invoke();
+                if (quiet && u.VersionText != Settings.SkipVersion)
+                    tray?.ShowTip("Update available", $"Ready Zoom and Record {u.VersionText} is ready (you have {Updates.CurrentText}).\nClick to see what's new.", () => ShowSettings("Updates"));
+            }
+            else AvailableUpdate = null;
+            return u;
+        }
+        catch (Exception ex)
+        {
+            Log.Error("update check", ex);
+            if (!quiet) throw;
+            return null;
+        }
+    }
+
+    /// <summary>Puts a downloaded, checked update in place and restarts into it. Returns what went wrong, or null (and the app exits).</summary>
+    public string? ApplyUpdate(string downloaded)
+    {
+        if (recorder != null) return "Stop the recording first, then update.";
+        string exe = Environment.ProcessPath ?? "";
+        if (exe.Length == 0) return "This copy's location couldn't be found.";
+        string? problem = Updates.Install(downloaded, exe);
+        if (problem != null) return problem;
+        try { Process.Start(new ProcessStartInfo(exe, "--restart --updated") { UseShellExecute = false }); }
+        catch (Exception ex)
+        {
+            Updates.Restore(exe);
+            return "The new version couldn't be started (" + ex.Message + "), so nothing was changed.";
+        }
+        ExitApp();
+        return null;
+    }
+
+    static ImageSource? LoadWindowIcon()
+    {
+        try
+        {
+            using var s = typeof(App).Assembly.GetManifestResourceStream("ReadyZoom.app.ico");
+            if (s == null) return null;
+            var f = BitmapFrame.Create(s, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+            f.Freeze();
+            return f;
+        }
+        catch (Exception ex) { Log.Error("window icon", ex); return null; }
+    }
+
+    IntPtr MessageHook(IntPtr h, int msg, IntPtr wp, IntPtr lp, ref bool handled)
+    {
+        if (hotkeys != null && hotkeys.Handle(msg, wp)) { handled = true; return IntPtr.Zero; }
+        if (msg == WM_COPYDATA)
+        {
+            try
+            {
+                var cds = Marshal.PtrToStructure<COPYDATASTRUCT>(lp);
+                string cmd = Marshal.PtrToStringUni(cds.lpData, cds.cbData / 2) ?? "";
+                Dispatcher.BeginInvoke(() => RunCommand(cmd));
+            }
+            catch (Exception ex) { Log.Error("command", ex); }
+            handled = true;
+            return new IntPtr(1);
+        }
+        return IntPtr.Zero;
+    }
+
+    /// <summary>Commands from the command line or a second copy of the app (ReadyZoomAndRecord.exe --still, --region, …).</summary>
+    public void RunCommand(string cmd)
+    {
+        switch (cmd.Trim().ToLowerInvariant())
+        {
+            case "still": ToggleStill(); break;
+            case "live": ToggleLive(LiveView.FullScreen); break;
+            case "lens": ToggleLive(LiveView.Lens); break;
+            case "stop": StopLive(); StillZoomWindow.Current?.BeginClose(); StopRecording(); break;
+            case "in": ZoomStep(1); break;
+            case "out": ZoomStep(-1); break;
+            case "menu": ShowCaptureMenu(); break;
+            case "region": CaptureRegion(); break;
+            case "screen": CaptureFullScreen(); break;
+            case "window": CaptureWindow(); break;
+            case "windowlist": TrayMenu.Toggle(this, true); break;
+            case "lastregion": CaptureLastRegion(); break;
+            case "scroll": CaptureScrolling(false); break;
+            case "webpage": CaptureScrolling(true); break;
+            case "record": ToggleRecording(RecordKind.Region); break;
+            case "recordwindow": ToggleRecording(RecordKind.Window); break;
+            case "recordscreen": ToggleRecording(RecordKind.Screen); break;
+            case "draw": ToggleDraw(); break;
+            case "exit": ExitApp(); break;
+            default: ShowSettings(); break;
+        }
+    }
+
+    // ------------------------------------------------------------------ keyboard shortcuts
+
+    public void RegisterHotkeys()
+    {
+        if (hotkeys == null) return;
+        hotkeys.UnregisterAll();
+        HotkeyErrors.Clear();
+        if (!HotkeysPaused && !hotkeysSuspended)
+        {
+            var used = new Dictionary<Hotkey, string>();
+            void Reg(int id, string setting, string label, string text, bool repeat, Action action)
+            {
+                var hk = Hotkey.Parse(text);
+                if (hk.IsEmpty) return;
+                if (used.TryGetValue(hk, out var other)) { HotkeyErrors[setting] = $"Already used for {other}."; return; }
+                used[hk] = label;
+                HotkeyErrors[setting] = hotkeys.Register(id, hk, repeat, action);
+            }
+            var s = Settings;
+            Reg(HK_STILL, nameof(s.HotkeyStill), "still zoom", s.HotkeyStill, false, ToggleStill);
+            Reg(HK_LIVE, nameof(s.HotkeyLive), "live zoom", s.HotkeyLive, false, () => ToggleLive(LiveView.FullScreen));
+            Reg(HK_LENS, nameof(s.HotkeyLens), "the live lens", s.HotkeyLens, false, () => ToggleLive(LiveView.Lens));
+            Reg(HK_IN, nameof(s.HotkeyZoomIn), "zoom in", s.HotkeyZoomIn, true, () => ZoomStep(1));
+            Reg(HK_OUT, nameof(s.HotkeyZoomOut), "zoom out", s.HotkeyZoomOut, true, () => ZoomStep(-1));
+            Reg(HK_REGION, nameof(s.HotkeyRegion), "region capture", s.HotkeyRegion, false, CaptureRegion);
+            Reg(HK_FULL, nameof(s.HotkeyFullScreen), "full-screen capture", s.HotkeyFullScreen, false, CaptureFullScreen);
+            Reg(HK_WINDOW, nameof(s.HotkeyWindow), "window capture", s.HotkeyWindow, false, CaptureWindow);
+            Reg(HK_LIST, nameof(s.HotkeyWindowList), "the window list", s.HotkeyWindowList, false, () => TrayMenu.Toggle(this, true));
+            Reg(HK_LAST, nameof(s.HotkeyLastRegion), "last region", s.HotkeyLastRegion, false, CaptureLastRegion);
+            Reg(HK_SCROLL, nameof(s.HotkeyScroll), "scrolling capture", s.HotkeyScroll, false, () => CaptureScrolling(false));
+            Reg(HK_WEB, nameof(s.HotkeyWebPage), "web page capture", s.HotkeyWebPage, false, () => CaptureScrolling(true));
+            Reg(HK_RECORD, nameof(s.HotkeyRecord), "recording", s.HotkeyRecord, false, () => ToggleRecording(RecordKind.Region));
+            Reg(HK_REC_WINDOW, nameof(s.HotkeyRecordWindow), "window recording", s.HotkeyRecordWindow, false, () => ToggleRecording(RecordKind.Window));
+            Reg(HK_REC_SCREEN, nameof(s.HotkeyRecordScreen), "screen recording", s.HotkeyRecordScreen, false, () => ToggleRecording(RecordKind.Screen));
+            Reg(HK_DRAW, nameof(s.HotkeyDraw), "draw on screen", s.HotkeyDraw, false, ToggleDraw);
+            Reg(HK_MENU, nameof(s.HotkeyCaptureMenu), "the capture menu", s.HotkeyCaptureMenu, false, ShowCaptureMenu);
+        }
+        UpdateEscHotkey();
+        tray?.Refresh();
+        HotkeysChanged?.Invoke();
+    }
+
+    void UpdateEscHotkey()
+    {
+        if (hotkeys == null) return;
+        bool want = !hotkeysSuspended && Settings.LiveEscExits && LiveZoom.Active is { Stopping: false };
+        if (want && !hotkeys.IsRegistered(HK_ESC)) hotkeys.Register(HK_ESC, new Hotkey(0, VK_ESCAPE), false, OnEsc);
+        else if (!want) hotkeys.Unregister(HK_ESC);
+    }
+
+    void OnEsc()
+    {
+        if (LiveZoom.Active != null) StopLive();
+        else StillZoomWindow.Current?.BeginClose();
+        UpdateEscHotkey();
+    }
+
+    /// <summary>While a shortcut box in Settings is listening, the shortcuts must not fire.</summary>
+    public void SuspendHotkeys() { hotkeysSuspended = true; RegisterHotkeys(); }
+    public void ResumeHotkeys() { hotkeysSuspended = false; RegisterHotkeys(); }
+
+    public void SetHotkeysPaused(bool paused)
+    {
+        HotkeysPaused = paused;
+        RegisterHotkeys();
+    }
+
+    // ------------------------------------------------------------------ zoom modes
+
+    public void ToggleStill()
+    {
+        if (StillZoomWindow.Current is { } w) { w.BeginClose(); return; }
+        double? level = null;
+        bool fromLive = false;
+        if (LiveZoom.Active is { } live)
+        {
+            // Freeze what live zoom is showing: same level, same place.
+            level = live.Stopping ? null : live.CurrentLevel;
+            fromLive = level != null;
+            live.Stop(false);
+            live.Join(1000);
+            osd?.HideNow();
+        }
+        try { StillZoomWindow.Open(this, level, fromLive); }
+        catch (Exception ex) { Log.Error("still zoom", ex); tray?.ShowTip("Still zoom could not start", ex.Message); }
+    }
+
+    public void ToggleLive(LiveView view)
+    {
+        if (LiveZoom.Active is { Stopping: false } a)
+        {
+            if (a.View == view) StopLive();
+            else StartLive(view, a.Target);
+            return;
+        }
+        StartLive(view, null);
+    }
+
+    public void StartLive(LiveView view, double? level)
+    {
+        StillZoomWindow.Current?.CloseNow();
+        if (LiveZoom.Active is { } old) { old.Stop(false); old.Join(1000); }
+        var s = Settings;
+        var o = new LiveOptions
+        {
+            Level = level ?? s.LiveStartZoom, Step = s.LiveZoomStep, View = view,
+            LensWidth = s.LensWidth, LensHeight = s.LensHeight, Shape = s.LensShape,
+            UseGpu = s.Renderer == Renderer.Gpu, Smooth = s.LiveSmooth, Animate = s.LiveAnimate,
+            FollowMonitors = s.LiveFollowMonitors, Filter = s.LiveFilter, FpsCap = s.LiveFps,
+            Exclude = osd != null ? new[] { osd.Hwnd } : Array.Empty<IntPtr>(),
+        };
+        var z = LiveZoom.Start(o, Dispatcher);
+        z.Ended += OnLiveEnded;
+        if (s.LiveWheel != WheelModifier.Off)
+            WheelHook.Start(s.LiveWheel, notches =>
+            {
+                // On the hook thread: change the level, then let the UI thread show it.
+                var lz = LiveZoom.Active;
+                if (lz == null || lz.Stopping) return;
+                double t = lz.ZoomBy(notches);
+                Dispatcher.BeginInvoke(() => ShowLevel(t, null));
+            });
+        UpdateEscHotkey();
+        tray?.Refresh();
+        LiveStateChanged?.Invoke();
+        if (s.LiveShowLevel) ShowLevel(z.Target, LiveHint());
+    }
+
+    string LiveHint()
+    {
+        var s = Settings;
+        var parts = new List<string>();
+        string wheel = s.LiveWheel switch { WheelModifier.CtrlAlt => "Ctrl+Alt+wheel", WheelModifier.CtrlShift => "Ctrl+Shift+wheel", WheelModifier.Ctrl => "Ctrl+wheel", _ => "" };
+        if (wheel.Length > 0) parts.Add(wheel + " zooms");
+        if (s.LiveEscExits) parts.Add("Esc stops");
+        else if (!Hotkey.Parse(s.HotkeyLive).IsEmpty) parts.Add(Hotkey.Parse(s.HotkeyLive) + " stops");
+        return string.Join("  ·  ", parts);
+    }
+
+    void ShowLevel(double level, string? hint)
+    {
+        if (!Settings.LiveShowLevel || osd == null) return;
+        if (LiveZoom.Active is not { Stopping: false }) return;
+        osd.ShowMessage($"{level:0.0#}×", hint, Monitors.FromCursor(), hint != null ? 2.2 : 0.9);
+    }
+
+    public void StopLive()
+    {
+        if (LiveZoom.Active is { } a) a.Stop(Settings.LiveAnimate);
+        osd?.HideNow();
+        UpdateEscHotkey();
+        tray?.Refresh();
+    }
+
+    void OnLiveEnded(LiveZoom z)
+    {
+        if (z.FailReason != null) tray?.ShowTip("Live zoom stopped", z.FailReason);
+        if (LiveZoom.Active == null)
+        {
+            WheelHook.Stop();
+            osd?.HideNow();
+        }
+        if (Settings.LiveRemember && z.FailReason == null) { Settings.LiveStartZoom = z.Target; SaveSoon(); }
+        UpdateEscHotkey();
+        tray?.Refresh();
+        LiveStateChanged?.Invoke();
+    }
+
+    void ZoomStep(int dir)
+    {
+        if (StillZoomWindow.Current is { } w) { w.ZoomBy(dir); return; }
+        if (LiveZoom.Active is { Stopping: false } a) { ShowLevel(a.ZoomBy(dir), null); return; }
+        if (dir > 0) StartLive(LiveView.FullScreen, null);
+    }
+
+    // ------------------------------------------------------------------ screen capture
+
+    public void ShowCaptureMenu() => TrayMenu.Toggle(this);
+
+    /// <summary>Runs one capture at a time, after the optional delay, and reports failures.</summary>
+    async void RunCapture(Func<Task> body)
+    {
+        if (busy) return;
+        busy = true;
+        try
+        {
+            if (Settings.CaptureDelay > 0)
+            {
+                var m = Monitors.FromCursor();
+                for (int n = Settings.CaptureDelay; n > 0; n--)
+                {
+                    osd?.ShowMessage(n.ToString(), "Capturing…", m, 1.2);
+                    await Task.Delay(1000);
+                }
+                osd?.HideNow();
+                await Task.Delay(80);
+            }
+            await body();
+        }
+        catch (Exception ex)
+        {
+            Log.Error("capture", ex);
+            tray?.ShowTip("Capture didn't work", ex.Message);
+        }
+        finally { busy = false; }
+    }
+
+    (Capture frozen, RECT rect) Freeze()
+    {
+        try { DwmFlush(); } catch { }
+        var vr = ScreenGrab.VirtualScreen;
+        return (Capture.Screen(vr, Settings.CaptureCursor), vr);
+    }
+
+    public void CaptureRegion() => RunCapture(async () =>
+    {
+        var (frozen, vr) = Freeze();
+        var pick = await SelectionOverlay.PickAsync(this, PickMode.Region, frozen, vr);
+        if (pick == null) return;
+        var r = ScreenGrab.Intersect(pick.Rect, vr);
+        if (ScreenGrab.IsEmpty(r)) return;
+        if (pick.Window == IntPtr.Zero) { Settings.LastRegion = new[] { r.Left, r.Top, r.Right, r.Bottom }; SaveSoon(); }
+        HandleCapture(frozen.Crop(r.Left - vr.Left, r.Top - vr.Top, r.Width, r.Height), pick.Window != IntPtr.Zero ? "Window" : "Region", pick.Title);
+    });
+
+    public void CaptureFullScreen() => RunCapture(() =>
+    {
+        try { DwmFlush(); } catch { }
+        var m = Monitors.FromCursor();
+        HandleCapture(Capture.Screen(m.Bounds, Settings.CaptureCursor).Bitmap, "Screen", null);
+        return Task.CompletedTask;
+    });
+
+    public void CaptureWindow() => RunCapture(async () =>
+    {
+        var (frozen, vr) = Freeze();
+        var pick = await SelectionOverlay.PickAsync(this, PickMode.Window, frozen, vr);
+        if (pick == null) return;
+        var r = ScreenGrab.Intersect(pick.Rect, vr);
+        if (ScreenGrab.IsEmpty(r)) return;
+        HandleCapture(frozen.Crop(r.Left - vr.Left, r.Top - vr.Top, r.Width, r.Height), "Window", pick.Title);
+    });
+
+    public void CaptureWindowFromList(WindowInfo w) => RunCapture(async () =>
+    {
+        if (IsIconic(w.Hwnd)) { ShowWindow(w.Hwnd, SW_RESTORE); await Task.Delay(400); }
+        // The window's own pixels, even when other windows cover it.
+        var bmp = await ScreenGrab.WindowSnapshotAsync(w.Hwnd, Settings.CaptureCursor);
+        if (bmp == null)
+        {
+            SetForegroundWindow(w.Hwnd);
+            await Task.Delay(350);
+            try { DwmFlush(); } catch { }
+            var r = ScreenGrab.Intersect(ScreenGrab.Bounds(w.Hwnd), ScreenGrab.VirtualScreen);
+            if (ScreenGrab.IsEmpty(r)) return;
+            bmp = Capture.Screen(r, Settings.CaptureCursor).Bitmap;
+        }
+        HandleCapture(bmp, "Window", w.Title);
+    });
+
+    public void CaptureLastRegion()
+    {
+        if (Settings.LastRegion is not { Length: 4 } a) { CaptureRegion(); return; }
+        RunCapture(() =>
+        {
+            try { DwmFlush(); } catch { }
+            var r = ScreenGrab.Intersect(new RECT(a[0], a[1], a[2], a[3]), ScreenGrab.VirtualScreen);
+            if (!ScreenGrab.IsEmpty(r)) HandleCapture(Capture.Screen(r, Settings.CaptureCursor).Bitmap, "Region", null);
+            return Task.CompletedTask;
+        });
+    }
+
+    public void CaptureScrolling(bool webPage) => RunCapture(async () =>
+    {
+        var (frozen, vr) = Freeze();
+        var pick = await SelectionOverlay.PickAsync(this, PickMode.ScrollTarget, frozen, vr);
+        if (pick == null) return;
+        var r = ScreenGrab.Intersect(pick.Rect, vr);
+        if (r.Width < 40 || r.Height < 40) return;
+        await Task.Delay(120);
+        var bmp = await ScrollCapture.RunAsync(r, pick.Window, webPage || Settings.ScrollToTopFirst, Settings.ScrollMaxHeight);
+        if (bmp != null) HandleCapture(bmp, webPage ? "Web page" : "Scrolling", pick.Title);
+    });
+
+    /// <summary>What happens to a fresh capture: the menu, or straight to file and/or clipboard (Settings › Capture).</summary>
+    public void HandleCapture(BitmapSource bmp, string kind, string? title)
+    {
+        switch (Settings.AfterCapture)
+        {
+            case AfterCapture.Save:
+                NotifySaved(Output.Save(bmp, Settings, kind, title));
+                break;
+            case AfterCapture.Copy:
+                tray?.ShowTip("Copied", Output.CopyImage(bmp) ? $"{bmp.PixelWidth} × {bmp.PixelHeight} picture copied to the clipboard." : "The clipboard was busy.");
+                break;
+            case AfterCapture.SaveAndCopy:
+                Output.CopyImage(bmp);
+                NotifySaved(Output.Save(bmp, Settings, kind, title));
+                break;
+            default:
+                var w = new CaptureResultWindow(this, bmp, kind, title);
+                w.Show();
+                break;
+        }
+    }
+
+    public void NotifySaved(string path) =>
+        tray?.ShowTip("Saved", $"{Path.GetFileName(path)}\nClick to show it in its folder.", () => ShowInFolder(path));
+
+    public static void ShowInFolder(string path)
+    {
+        try { Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true }); }
+        catch (Exception ex) { Log.Error("show in folder", ex); }
+    }
+
+    public void OpenFolder(string folder)
+    {
+        try
+        {
+            Directory.CreateDirectory(folder);
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{folder}\"") { UseShellExecute = true });
+        }
+        catch (Exception ex) { Log.Error("open folder", ex); }
+    }
+
+    // ------------------------------------------------------------------ screen recording
+
+    public async void ToggleRecording(RecordKind kind)
+    {
+        if (recorder != null) { StopRecording(); return; }
+        if (busy) return;
+        busy = true;
+        RECT area;
+        MonitorInfo mon;
+        string? title = null;
+        RecordTarget target;
+        try
+        {
+            StillZoomWindow.Current?.CloseNow();
+            if (kind == RecordKind.Screen)
+            {
+                mon = Monitors.FromCursor();
+                area = mon.Bounds;
+                target = new RecordTarget { Kind = RecordKind.Screen, Monitor = mon };
+            }
+            else
+            {
+                var (frozen, vr) = Freeze();
+                var pick = await SelectionOverlay.PickAsync(this, kind == RecordKind.Region ? PickMode.RecordRegion : PickMode.RecordWindow, frozen, vr);
+                if (pick == null) return;
+                if (kind == RecordKind.Region)
+                {
+                    mon = pick.Monitor;
+                    area = ScreenGrab.Intersect(pick.Rect, mon.Bounds);
+                    target = new RecordTarget { Kind = RecordKind.Region, Monitor = mon, Region = area };
+                }
+                else
+                {
+                    if (pick.Window == IntPtr.Zero) return;
+                    mon = Monitors.FromPoint(new POINT(pick.Rect.Left + pick.Rect.Width / 2, pick.Rect.Top + pick.Rect.Height / 2));
+                    area = ScreenGrab.Bounds(pick.Window);
+                    title = pick.Title;
+                    target = new RecordTarget { Kind = RecordKind.Window, Window = pick.Window, Monitor = mon, Title = title };
+                    SetForegroundWindow(pick.Window);
+                }
+            }
+            if (Settings.RecordCountdown && !await Countdown.RunAsync(ScreenGrab.Intersect(area, mon.Bounds), 3)) return;
+            var opts = new RecordOptions
+            {
+                Fps = Settings.RecordFps, Quality = Settings.RecordQuality, Cursor = Settings.RecordCursor,
+                SystemAudio = Settings.RecordSystemAudio, Microphone = Settings.RecordMic,
+            };
+            recorder = await Recorder.StartAsync(target, opts, Recorder.TempPath());
+        }
+        catch (Exception ex)
+        {
+            Log.Error("start recording", ex);
+            tray?.ShowTip("Recording couldn't start", ex.Message);
+            recorder = null;
+            return;
+        }
+        finally { busy = false; }
+
+        var rec = recorder;
+        if (kind == RecordKind.Region) { recFrame = new RegionFrame(area, mon.Scale); recFrame.Show(); }
+        recBar = new RecordingBar(this, rec, area, mon, Hotkey.Parse(Settings.HotkeyRecord).ToString());
+        recBar.StopClicked += StopRecording;
+        recBar.DiscardClicked += DiscardRecording;
+        recBar.Show();
+        tray?.Refresh();
+
+        string? error = await rec.Completion;
+        recBar?.Close(); recBar = null;
+        recFrame?.Close(); recFrame = null;
+        recorder = null;
+        tray?.Refresh();
+        if (discardRecording)
+        {
+            discardRecording = false;
+            try { File.Delete(rec.FilePath); } catch { }
+            return;
+        }
+        if (error != null) { tray?.ShowTip("Recording failed", error); return; }
+        if (rec.Warning != null) tray?.ShowTip("Recorded without some sound", rec.Warning);
+        var s = Settings;
+        string sound = (s.RecordSystemAudio, s.RecordMic) switch { (true, true) => "computer sound + microphone", (true, false) => "computer sound", (false, true) => "microphone", _ => "no sound" };
+        string info = $"{rec.Width} × {rec.Height}  ·  {s.RecordFps} fps  ·  {rec.Codec}  ·  {sound}";
+        if (s.RecordShowEditor)
+        {
+            var w = new RecordingWindow(this, rec.FilePath, info, title,
+                new VideoInfo(rec.Width, rec.Height, s.RecordFps, s.RecordSystemAudio || s.RecordMic, TimeSpan.Zero));
+            w.Show();
+            w.Activate();
+        }
+        else
+        {
+            Directory.CreateDirectory(s.VideoFolder);
+            string dest = Path.Combine(s.VideoFolder, Output.MakeName(s.FileNamePattern, "Recording", title, ".mp4"));
+            for (int n = 2; File.Exists(dest); n++) dest = Path.Combine(s.VideoFolder, Path.GetFileNameWithoutExtension(dest) + $" ({n}).mp4");
+            File.Move(rec.FilePath, dest);
+            NotifySaved(dest);
+        }
+    }
+
+    public void StopRecording() => recorder?.Stop();
+
+    public void DiscardRecording()
+    {
+        if (recorder == null) return;
+        discardRecording = true;
+        recorder.Stop();
+    }
+
+    public void TogglePauseRecording()
+    {
+        recBar?.TogglePause();
+        tray?.Refresh();
+    }
+
+    public string RecordingTime => recorder == null ? "" : recorder.Elapsed.ToString(@"m\:ss");
+
+    // ------------------------------------------------------------------ draw on screen
+
+    public void ToggleDraw()
+    {
+        StillZoomWindow.Current?.CloseNow();
+        DrawWindow.Toggle(this);
+    }
+
+    // ------------------------------------------------------------------ windows and settings
+
+    public void ShowSettings(string? page = null)
+    {
+        if (Exiting) return;
+        if (settingsWindow == null)
+        {
+            settingsWindow = new SettingsWindow(this);
+            settingsWindow.Closed += (_, _) => settingsWindow = null;
+        }
+        settingsWindow.Show();
+        if (settingsWindow.WindowState == WindowState.Minimized) settingsWindow.WindowState = WindowState.Normal;
+        if (page != null) settingsWindow.GoTo(page);
+        settingsWindow.Activate();
+    }
+
+    public void TrayTip()
+    {
+        if (Settings.TrayTipShown) return;
+        Settings.TrayTipShown = true;
+        SaveSoon();
+        var s = Settings;
+        tray?.ShowTip("Ready Zoom and Record is running in the tray",
+            $"Click the icon for capture, recording, drawing and zoom.\nRegion capture: {Hotkey.Parse(s.HotkeyRegion)}   Still zoom: {Hotkey.Parse(s.HotkeyStill)}");
+    }
+
+    public void SaveSoon() { saveTimer.Stop(); saveTimer.Start(); }
+
+    /// <summary>Any setting changed in the Settings window.</summary>
+    public void Changed()
+    {
+        Settings.Normalize();
+        SaveSoon();
+        tray?.Refresh();
+    }
+
+    public void HotkeysEdited() { Changed(); RegisterHotkeys(); }
+    public void StartupEdited() { Changed(); AutoStart.Apply(Settings.StartWithWindows); }
+    public void GpuEdited() { Changed(); GpuInfo.ApplyPreference(Settings.Gpu); }
+
+    public void ResetSettings()
+    {
+        bool tip = Settings.TrayTipShown;
+        Settings = new AppSettings { TrayTipShown = tip };
+        Settings.Normalize();
+        Settings.Save();
+        RegisterHotkeys();
+        AutoStart.Apply(Settings.StartWithWindows);
+        GpuInfo.ApplyPreference(Settings.Gpu);
+    }
+
+    public void Restart()
+    {
+        try
+        {
+            Settings.Save();
+            Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--restart --settings") { UseShellExecute = false });
+            ExitApp();
+        }
+        catch (Exception ex) { Log.Error("restart", ex); }
+    }
+
+    public void ExitApp()
+    {
+        if (Exiting) return;
+        if (recorder != null)
+        {
+            var r = MessageBox.Show("A recording is in progress. Stop it and exit? (The recording will be lost.)", "Ready Zoom and Record", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
+            if (r != MessageBoxResult.OK) return;
+            discardRecording = true;
+            recorder.Stop();
+            recorder.Completion.Wait(3000);
+        }
+        Exiting = true;
+        try
+        {
+            StillZoomWindow.Current?.CloseNow();
+            DrawWindow.Current?.Close();
+            TrayMenu.Current?.Close();
+            if (LiveZoom.Active is { } a) { a.Stop(false); a.Join(1000); }
+            WheelHook.Stop();
+            hotkeys?.UnregisterAll();
+            saveTimer.Stop();
+            Settings.Save();
+            tray?.Dispose();
+            foreach (Window w in Windows.OfType<Window>().ToList()) { try { w.Close(); } catch { } }
+            messages?.Dispose();
+        }
+        catch (Exception ex) { Log.Error("exit", ex); }
+        ClipCursorNone(IntPtr.Zero);
+        Shutdown();
+    }
+}

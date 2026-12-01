@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+
+    <AssemblyName>ReadyZoomAndRecord</AssemblyName>
+    <RootNamespace>ReadyZoom</RootNamespace>
+    <StartupObject>ReadyZoom.Program</StartupObject>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+
+    <Product>Ready Zoom and Record</Product>
+    <Company>seenixh</Company>
+    <Authors>seenixh</Authors>
+    <Copyright>seenixh</Copyright>
+    <AssemblyTitle>Ready Zoom and Record</AssemblyTitle>
+    <Description>Screen zoom, capture, recording and drawing for Windows</Description>
+    <Version>1.0.0</Version>
+
+    <!-- The Magnification API is not available to 32-bit processes on 64-bit Windows. -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PlatformTarget>x64</PlatformTarget>
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <DebugType>embedded</DebugType>
+    <!-- Stack traces name files as ReadyZoomAndRecord\src\… instead of the folder the build ran in. -->
+    <PathMap>$(MSBuildProjectDirectory)=ReadyZoomAndRecord</PathMap>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- Compiler output goes to out\; bin\ holds only the finished ReadyZoomAndRecord.exe. -->
+    <BaseOutputPath>out\</BaseOutputPath>
+
+    <!-- WPF0001: Window.ThemeMode (the Windows 11 Fluent look) is still marked experimental. -->
+    <NoWarn>$(NoWarn);WPF0001;WFO0003</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="app.ico" LogicalName="ReadyZoom.app.ico" />
+  </ItemGroup>
+
+</Project>

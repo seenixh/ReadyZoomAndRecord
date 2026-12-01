@@ -1,0 +1,148 @@
+; Ready Zoom and Record's installer (Inno Setup 6). Made by release.ps1, which passes the version and the program:
+;   ISCC /DAppVersion=1.0.0 /DSourceExe=<folder>\ReadyZoomAndRecord.exe /O<folder> /F<file name> installer\ReadyZoomAndRecord.iss
+; It installs for the current Windows account only (no administrator needed), in %LOCALAPPDATA%\Programs\Ready Zoom and Record,
+; with a Start menu shortcut (and a desktop one if wanted). Settings stay in %APPDATA%\Ready Zoom and Record and pictures and
+; recordings in Pictures / Videos, so uninstalling leaves them. "Start with Windows" and the graphics card choice are the app's
+; own settings; uninstalling removes them if they belong to this copy.
+; /DTestBuild makes a copy for testing the installer itself: another name and ID, its startup entry in a test key, and no
+; closing of a running Ready Zoom and Record (/DTestMutex puts that back).
+
+#ifndef AppVersion
+  #error Pass the version: /DAppVersion=1.0.0
+#endif
+#ifndef SourceExe
+  #define SourceExe "..\bin\ReadyZoomAndRecord.exe"
+#endif
+
+#define ExeName "ReadyZoomAndRecord.exe"
+#if !defined(TestBuild) || defined(TestMutex)
+  #define Mutex "Local\ReadyZoomAndRecord.SingleInstance.v1"
+#else
+  #define Mutex "Local\ReadyZoomAndRecord.InstallerTest.NotUsed"
+#endif
+#define GpuKey "Software\Microsoft\DirectX\UserGpuPreferences"
+#ifdef TestBuild
+  #define AppId "{{2F5FA525-ADDC-4C2E-86F8-70CBF8DC82D6}"
+  #define AppName "Ready Zoom and Record Test"
+  #define RunKey "Software\ReadyZoomAndRecordInstallerTest\Run"
+#else
+  #define AppId "{{33AC364E-D0E5-41E1-B859-708EA446CD57}"
+  #define AppName "Ready Zoom and Record"
+  #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
+#endif
+#define RunValue "Ready Zoom and Record"
+
+[Setup]
+AppId={#AppId}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher=seenixh
+AppPublisherURL=https://github.com/seenixh/ReadyZoomAndRecord
+AppSupportURL=https://github.com/seenixh/ReadyZoomAndRecord/issues
+AppUpdatesURL=https://github.com/seenixh/ReadyZoomAndRecord/releases
+AppCopyright=seenixh
+VersionInfoVersion={#AppVersion}
+VersionInfoProductName=Ready Zoom and Record
+VersionInfoDescription={#AppName} Setup
+; For this Windows account only: {autopf} is %LOCALAPPDATA%\Programs, and there's no administrator prompt.
+PrivilegesRequired=lowest
+DefaultDirName={autopf}\{#AppName}
+DisableProgramGroupPage=yes
+DisableReadyPage=yes
+; Windows 10 version 2004 or later, 64-bit (live zoom's magnifier and recording need it).
+MinVersion=10.0.19041
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+WizardStyle=modern
+SetupIconFile=..\app.ico
+UninstallDisplayIcon={app}\{#ExeName}
+UninstallDisplayName={#AppName}
+Compression=lzma2/max
+SolidCompression=yes
+; A running copy is asked to close in PrepareToInstall below (so it can save its settings), not by Restart Manager.
+CloseApplications=no
+RestartApplications=no
+
+[Tasks]
+Name: "desktopicon"; Description: "Put a shortcut on the desktop"; Flags: unchecked
+
+[Files]
+Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"; Comment: "Screen zoom, capture, recording and drawing"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ExeName}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#ExeName}"; Description: "Start {#AppName} now"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; What Check for updates leaves after swapping in a new version (it goes the next time the app starts).
+Type: files; Name: "{app}\{#ExeName}.old"
+
+[Code]
+// Asks a running Ready Zoom and Record to exit (it saves its settings first; one that is recording asks before it
+// stops), and waits up to 15 seconds for it to go. True once none is running.
+function CloseRunningCopy(Exe: String): Boolean;
+var
+  Code, I: Integer;
+begin
+  Result := not CheckForMutexes('{#Mutex}');
+  if Result or (Exe = '') then exit;
+  Exec(Exe, '--exit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  for I := 1 to 30 do
+  begin
+    if not CheckForMutexes('{#Mutex}') then
+    begin
+      Sleep(500);  // a moment for the process itself to end after it lets go of the lock
+      Result := True;
+      exit;
+    end;
+    Sleep(500);
+  end;
+end;
+
+// Installing over a running copy: close it first. The copy already in the folder (or else the new one, unpacked to a
+// temporary folder) passes the request on to whichever copy is running.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Exe: String;
+begin
+  Result := '';
+  if not CheckForMutexes('{#Mutex}') then exit;
+  Exe := ExpandConstant('{app}\{#ExeName}');
+  if not FileExists(Exe) then
+  begin
+    ExtractTemporaryFile('{#ExeName}');
+    Exe := ExpandConstant('{tmp}\{#ExeName}');
+  end;
+  if not CloseRunningCopy(Exe) then
+    Result := 'Ready Zoom and Record is still running. Right-click its icon in the notification area, choose Exit, then click Back and Next to try again.';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := CloseRunningCopy(ExpandConstant('{app}\{#ExeName}'));
+  while not Result do
+  begin
+    if SuppressibleMsgBox('Ready Zoom and Record is still running. Right-click its icon in the notification area, choose Exit, then click Retry.',
+                          mbInformation, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then exit;
+    Result := not CheckForMutexes('{#Mutex}');
+  end;
+end;
+
+// Uninstalling: the startup entry and the graphics card choice go too, if they belong to this copy (another copy's are
+// left alone).
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Command, Exe: String;
+begin
+  if CurUninstallStep <> usUninstall then exit;
+  Exe := ExpandConstant('{app}\{#ExeName}');
+  if RegQueryStringValue(HKCU, '{#RunKey}', '{#RunValue}', Command) then
+    if Pos(Lowercase(Exe), Lowercase(Command)) > 0 then
+      RegDeleteValue(HKCU, '{#RunKey}', '{#RunValue}');
+  if RegValueExists(HKCU, '{#GpuKey}', Exe) then
+    RegDeleteValue(HKCU, '{#GpuKey}', Exe);
+end;

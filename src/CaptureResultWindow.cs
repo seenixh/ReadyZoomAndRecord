@@ -1,0 +1,415 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using static ReadyZoom.Native;
+
+namespace ReadyZoom;
+
+/// <summary>The menu after a capture: save, save as, copy, print, draw on it, open in another app, copy text, pin.</summary>
+internal sealed class CaptureResultWindow : Window
+{
+    readonly App app;
+    AppSettings S => app.Settings;
+    BitmapSource image;
+    readonly string kind;
+    readonly string? windowTitle;
+    string? tempPath;
+    readonly Image preview = new() { Stretch = Stretch.Uniform, MaxWidth = 600, MaxHeight = 340, Cursor = Cursors.Hand };
+    readonly TextBlock sizeText = new() { FontSize = 13, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(10, 0, 0, 2) };
+    readonly TextBlock status = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+    readonly Button openIn;
+
+    public CaptureResultWindow(App app, BitmapSource image, string kind, string? windowTitle)
+    {
+        this.app = app;
+        this.image = image;
+        this.kind = kind;
+        this.windowTitle = windowTitle;
+        Title = "Ready Zoom and Record capture";
+        ThemeMode = ThemeMode.System;
+        if (app.WindowIcon != null) Icon = app.WindowIcon;
+        Topmost = true;
+        ResizeMode = ResizeMode.NoResize;
+        SizeToContent = SizeToContent.WidthAndHeight;
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        Left = -32000;                       // placed on the right monitor once its size is known
+
+        var root = new StackPanel { Margin = new Thickness(20, 14, 20, 16), Width = 600 };
+        var head = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
+        head.Children.Add(new TextBlock { Text = kind + " capture", FontSize = 18, FontWeight = FontWeights.SemiBold });
+        sizeText.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+        head.Children.Add(sizeText);
+        root.Children.Add(head);
+
+        var frame = new Border
+        {
+            CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1), Padding = new Thickness(6),
+            Child = preview, HorizontalAlignment = HorizontalAlignment.Center, ToolTip = "Click to draw on it",
+        };
+        frame.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+        frame.SetResourceReference(Border.BackgroundProperty, "CardBackgroundFillColorDefaultBrush");
+        preview.MouseLeftButtonUp += (_, _) => Edit();
+        RenderOptions.SetBitmapScalingMode(preview, BitmapScalingMode.HighQuality);
+        root.Children.Add(frame);
+
+        var tiles = new UniformGrid { Columns = 4, Margin = new Thickness(-4, 12, -4, 0) };
+        tiles.Children.Add(Tile("", "Save", "Ctrl+S", Save, accent: true));
+        tiles.Children.Add(Tile("", "Save as…", "Ctrl+Shift+S", SaveAs));
+        tiles.Children.Add(Tile("", "Copy", "Ctrl+C", Copy));
+        tiles.Children.Add(Tile("", "Print…", "Ctrl+P", Print));
+        tiles.Children.Add(Tile("", "Draw on it", "D", Edit));
+        openIn = Tile("", "Open in  ▾", "O", ShowOpenIn);
+        tiles.Children.Add(openIn);
+        tiles.Children.Add(Tile("", "Copy text", "T", CopyText));
+        tiles.Children.Add(Tile("", "Pin to screen", "P", Pin));
+        root.Children.Add(tiles);
+
+        var foot = new DockPanel { Margin = new Thickness(0, 12, 0, 0), LastChildFill = true };
+        var close = new Button { Content = "Close", Padding = new Thickness(18, 5, 18, 5) };
+        close.Click += (_, _) => Close();
+        DockPanel.SetDock(close, Dock.Right);
+        foot.Children.Add(close);
+        status.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+        status.Text = $"Saves as {S.CaptureFormat.ToString().ToUpperInvariant()} in {S.SaveFolder}";
+        foot.Children.Add(status);
+        root.Children.Add(foot);
+        Content = root;
+
+        ShowImage();
+        PreviewKeyDown += OnKey;
+        Loaded += (_, _) => PlaceOnMonitor();
+    }
+
+    void PlaceOnMonitor()
+    {
+        IntPtr h = new WindowInteropHelper(this).Handle;
+        var m = Monitors.FromCursor();
+        GetWindowRect(h, out var r);
+        int x = m.Work.Left + (m.Work.Width - r.Width) / 2, y = m.Work.Top + (m.Work.Height - r.Height) / 2;
+        SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE);
+        Activate();
+        SetForegroundWindow(h);
+    }
+
+    void ShowImage()
+    {
+        preview.Source = image;
+        sizeText.Text = $"{image.PixelWidth} × {image.PixelHeight} px";
+        tempPath = null;
+    }
+
+    Button Tile(string glyph, string text, string keys, Action click, bool accent = false)
+    {
+        var stack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
+        stack.Children.Add(new TextBlock { Text = glyph, FontFamily = Kit.Glyphs, FontSize = 20, HorizontalAlignment = HorizontalAlignment.Center });
+        stack.Children.Add(new TextBlock { Text = text, FontSize = 13, Margin = new Thickness(0, 6, 0, 0), HorizontalAlignment = HorizontalAlignment.Center });
+        var b = new Button { Content = stack, Height = 70, Margin = new Thickness(4), HorizontalAlignment = HorizontalAlignment.Stretch, ToolTip = $"{text.TrimEnd('▾', ' ')} ({keys})" };
+        if (accent && TryFindResource("AccentButtonStyle") is Style st) b.Style = st;
+        b.Click += (_, _) => Run(click);
+        return b;
+    }
+
+    void Run(Action a)
+    {
+        try { a(); }
+        catch (Exception ex) { Log.Error("capture action", ex); status.Text = "That didn't work: " + ex.Message; }
+    }
+
+    void OnKey(object sender, KeyEventArgs e)
+    {
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var mods = Keyboard.Modifiers;
+        bool ctrl = (mods & ModifierKeys.Control) != 0, shift = (mods & ModifierKeys.Shift) != 0;
+        Action? a = key switch
+        {
+            Key.Escape => Close,
+            Key.S when ctrl && shift => SaveAs,
+            Key.S when ctrl => Save,
+            Key.C when ctrl => Copy,
+            Key.P when ctrl => Print,
+            Key.D or Key.E when mods == ModifierKeys.None => Edit,
+            Key.O when mods == ModifierKeys.None => ShowOpenIn,
+            Key.T when mods == ModifierKeys.None => CopyText,
+            Key.P when mods == ModifierKeys.None => Pin,
+            _ => null,
+        };
+        if (a == null) return;
+        e.Handled = true;
+        Run(a);
+    }
+
+    void Save()
+    {
+        string path = Output.Save(image, S, kind, windowTitle);
+        app.NotifySaved(path);
+        Close();
+    }
+
+    void SaveAs()
+    {
+        string? path = Output.SaveAs(image, S, kind, windowTitle, this);
+        if (path == null) return;
+        app.NotifySaved(path);
+        Close();
+    }
+
+    void Copy()
+    {
+        status.Text = Output.CopyImage(image) ? "Copied to the clipboard." : "The clipboard is busy; try again.";
+    }
+
+    void Print()
+    {
+        Output.Print(image, "Ready Zoom and Record capture");
+        status.Text = "Sent to the printer.";
+    }
+
+    void Edit()
+    {
+        var ed = new ImageEditorWindow(app, image) { Owner = this };
+        if (ed.ShowDialog() == true && ed.Result != null)
+        {
+            image = ed.Result;
+            ShowImage();
+            status.Text = "Your drawing is now part of the picture.";
+        }
+    }
+
+    string FileForApps() => tempPath ??= Output.TempFile(image, kind);
+
+    void ShowOpenIn()
+    {
+        var menu = new ContextMenu { PlacementTarget = openIn, Placement = PlacementMode.Bottom };
+        var apps = EditorApps.Detect(S);
+        foreach (var e in apps)
+        {
+            var item = new MenuItem { Header = e.Name };
+            if (e.Icon != null) item.Icon = new Image { Source = e.Icon, Width = 16, Height = 16 };
+            var entry = e;
+            item.Click += (_, _) => Run(() =>
+            {
+                EditorApps.Open(entry, FileForApps());
+                status.Text = $"Opened in {entry.Name}.";
+            });
+            menu.Items.Add(item);
+        }
+        if (apps.Count == 0) menu.Items.Add(new MenuItem { Header = "No picture apps found", IsEnabled = false });
+        menu.Items.Add(new Separator());
+        var add = new MenuItem { Header = "Add an app…" };
+        add.Click += (_, _) => Run(AddApp);
+        menu.Items.Add(add);
+        var manage = new MenuItem { Header = "Choose which apps show…" };
+        manage.Click += (_, _) => app.ShowSettings("Capture");
+        menu.Items.Add(manage);
+        menu.IsOpen = true;
+    }
+
+    void AddApp()
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Choose a picture editor", Filter = "Programs|*.exe",
+            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        var e = EditorApps.AddCustom(S, dlg.FileName);
+        app.Changed();
+        EditorApps.Open(e, FileForApps());
+        status.Text = $"Added {e.Name} and opened the picture in it.";
+    }
+
+    async void CopyText()
+    {
+        status.Text = "Reading the text…";
+        try
+        {
+            string? text = await Output.RecognizeTextAsync(image);
+            if (text == null) status.Text = "Windows has no text-recognition language installed (Settings › Time & language › Language).";
+            else if (text.Length == 0) status.Text = "No text found in the picture.";
+            else status.Text = Output.CopyText(text) ? $"Copied {text.Split('\n').Length} line(s) of text." : "The clipboard is busy; try again.";
+        }
+        catch (Exception ex) { Log.Error("ocr", ex); status.Text = "Couldn't read the text: " + ex.Message; }
+    }
+
+    void Pin()
+    {
+        new PinWindow(app, image).Show();
+        Close();
+    }
+}
+
+/// <summary>Draw on a captured picture before saving it.</summary>
+internal sealed class ImageEditorWindow : Window
+{
+    public BitmapSource? Result { get; private set; }
+    readonly BitmapSource src;
+    readonly Annotator ann;
+    readonly Grid content;
+    readonly ScaleTransform scale = new();
+    readonly ScrollViewer viewer;
+    readonly Image img;
+    double viewZoom = 1;
+    readonly TextBlock zoomText = Kit.Label("100%", 13);
+
+    public ImageEditorWindow(App app, BitmapSource source)
+    {
+        src = source;
+        Title = "Draw on the capture";
+        ThemeMode = ThemeMode.System;
+        if (app.WindowIcon != null) Icon = app.WindowIcon;
+        Topmost = true;
+        var work = SystemParameters.WorkArea;
+        Width = Math.Min(work.Width * 0.85, Math.Max(760, source.PixelWidth + 80));
+        Height = Math.Min(work.Height * 0.85, Math.Max(520, source.PixelHeight + 160));
+        WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        Background = new SolidColorBrush(Color.FromRgb(0x20, 0x20, 0x24));
+
+        var s = app.Settings;
+        ann = new Annotator(s.PenTool, Annotator.ParseColor(s.PenColor), s.PenSize)
+        {
+            Zoom = () => viewZoom,
+            Pixelate = r => Annotator.PixelatedCopy(src, new Int32Rect((int)r.X, (int)r.Y, (int)Math.Ceiling(r.Width), (int)Math.Ceiling(r.Height))),
+        };
+        img = new Image { Source = src, Stretch = Stretch.Fill };
+        content = new Grid { Width = src.PixelWidth, Height = src.PixelHeight, Background = Brushes.White };
+        content.Children.Add(img);
+        content.Children.Add(ann.Ink);
+        var host = new Border { Child = content, LayoutTransform = scale, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(20) };
+        viewer = new ScrollViewer { Content = host, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        ann.AddTools(row);
+        row.Children.Add(Kit.Separator());
+        row.Children.Add(Kit.IconButton(Icons.Minus, "Zoom out (Ctrl+wheel)", () => SetZoom(viewZoom / 1.25)));
+        zoomText.MinWidth = 48; zoomText.TextAlignment = TextAlignment.Center;
+        row.Children.Add(zoomText);
+        row.Children.Add(Kit.IconButton(Icons.Plus, "Zoom in (Ctrl+wheel)", () => SetZoom(viewZoom * 1.25)));
+        row.Children.Add(Kit.Separator());
+        var done = Kit.Button(Kit.Label("Done", 14), "Keep the drawing (Ctrl+Enter)", Done);
+        done.Background = Kit.SelectedBrush; done.Tag = "selected"; done.Padding = new Thickness(14, 0, 14, 0);
+        row.Children.Add(done);
+        row.Children.Add(Kit.Button(Kit.Label("Cancel", 14), "Leave without the drawing (Esc)", () => { DialogResult = false; }));
+        var bar = Kit.Bar(row);
+        bar.Margin = new Thickness(8);
+
+        var dock = new DockPanel();
+        DockPanel.SetDock(bar, Dock.Top);
+        dock.Children.Add(bar);
+        dock.Children.Add(viewer);
+        Content = dock;
+
+        Loaded += (_, _) =>
+        {
+            double k = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            double fit = Math.Min((viewer.ActualWidth - 50) / src.PixelWidth, (viewer.ActualHeight - 50) / src.PixelHeight);
+            SetZoom(Math.Min(1 / k, fit));      // actual pixels when it fits, otherwise fit the window
+        };
+        PreviewKeyDown += (_, e) =>
+        {
+            if (ann.IsTyping) return;
+            var key = e.Key == Key.System ? e.SystemKey : e.Key;
+            if (key == Key.Escape) { e.Handled = true; DialogResult = false; return; }
+            if ((key == Key.Enter || key == Key.S) && (Keyboard.Modifiers & ModifierKeys.Control) != 0) { e.Handled = true; Done(); return; }
+            if (ann.HandleKey(key, Keyboard.Modifiers)) e.Handled = true;
+        };
+        PreviewMouseWheel += (_, e) =>
+        {
+            if ((Keyboard.Modifiers & ModifierKeys.Control) == 0) return;
+            e.Handled = true;
+            SetZoom(viewZoom * (e.Delta > 0 ? 1.15 : 1 / 1.15));
+        };
+        Closed += (_, _) =>
+        {
+            s.PenTool = ann.Tool is DrawTool.Eraser or DrawTool.Pixelate ? DrawTool.Pen : ann.Tool;
+            s.PenColor = ann.Color.ToString();
+            s.PenSize = ann.Size;
+            app.SaveSoon();
+        };
+    }
+
+    void SetZoom(double z)
+    {
+        viewZoom = Math.Clamp(z, 0.05, 16);
+        scale.ScaleX = scale.ScaleY = viewZoom;
+        double k = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        zoomText.Text = $"{viewZoom * k * 100:0}%";
+        RenderOptions.SetBitmapScalingMode(img, viewZoom * k >= 2 ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
+        ann.RefreshAttributes();
+    }
+
+    void Done()
+    {
+        ann.CommitText();
+        if (!ann.HasDrawings) { DialogResult = false; return; }
+        var rtb = new RenderTargetBitmap(src.PixelWidth, src.PixelHeight, 96, 96, PixelFormats.Pbgra32);
+        rtb.Render(content);
+        rtb.Freeze();
+        Result = rtb;
+        DialogResult = true;
+    }
+}
+
+/// <summary>A capture pinned on top of everything: drag to move, wheel to resize, Ctrl+wheel for see-through.</summary>
+internal sealed class PinWindow : Window
+{
+    readonly BitmapSource image;
+    readonly Image view;
+    double zoom = 1;
+    readonly double dpi;
+    readonly App app;
+
+    public PinWindow(App app, BitmapSource image)
+    {
+        this.app = app;
+        this.image = image;
+        Title = "Ready Zoom and Record pin";
+        WindowStyle = WindowStyle.None;
+        ResizeMode = ResizeMode.NoResize;
+        Topmost = true;
+        ShowInTaskbar = false;
+        SizeToContent = SizeToContent.WidthAndHeight;
+        var m = Monitors.FromCursor();
+        dpi = m.Scale;
+        view = new Image { Source = image, Stretch = Stretch.Fill };
+        RenderOptions.SetBitmapScalingMode(view, BitmapScalingMode.HighQuality);
+        Content = new Border { Child = view, BorderThickness = new Thickness(1), BorderBrush = new SolidColorBrush(Color.FromRgb(0x4F, 0x8E, 0xF7)) };
+        ToolTip = "Drag to move · wheel to resize · Ctrl+wheel to see through · double-click or Esc to close";
+        ApplyZoom();
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        var c = Monitors.Cursor();
+        Left = (c.X - image.PixelWidth / 2.0) / dpi;
+        Top = (c.Y - image.PixelHeight / 2.0) / dpi;
+
+        MouseLeftButtonDown += (_, e) => { if (e.ClickCount == 2) Close(); else try { DragMove(); } catch { } };
+        MouseWheel += (_, e) =>
+        {
+            if ((Keyboard.Modifiers & ModifierKeys.Control) != 0) Opacity = Math.Clamp(Opacity + (e.Delta > 0 ? 0.1 : -0.1), 0.2, 1);
+            else { zoom = Math.Clamp(zoom * (e.Delta > 0 ? 1.1 : 1 / 1.1), 0.1, 8); ApplyZoom(); }
+        };
+        KeyDown += (_, e) => { if (e.Key == Key.Escape) Close(); };
+
+        var menu = new ContextMenu();
+        void Add(string header, Action a) { var i = new MenuItem { Header = header }; i.Click += (_, _) => a(); menu.Items.Add(i); }
+        Add("Copy", () => Output.CopyImage(image));
+        Add("Save as…", () => { var p = Output.SaveAs(image, app.Settings, "Pinned", null, this); if (p != null) app.NotifySaved(p); });
+        Add("Actual size", () => { zoom = 1; Opacity = 1; ApplyZoom(); });
+        menu.Items.Add(new Separator());
+        Add("Close", Close);
+        ContextMenu = menu;
+        SourceInitialized += (_, _) => AddExStyle(new WindowInteropHelper(this).Handle, WS_EX_TOOLWINDOW);
+    }
+
+    void ApplyZoom()
+    {
+        view.Width = image.PixelWidth / dpi * zoom;
+        view.Height = image.PixelHeight / dpi * zoom;
+    }
+}
