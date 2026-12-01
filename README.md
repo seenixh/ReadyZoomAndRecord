@@ -120,7 +120,7 @@ downloaded until you choose to. A check is one request to GitHub's releases API 
 The same page links to this repository, its releases and issues.
 
 ## Files
-* Settings: `%APPDATA%\Ready Zoom and Record\settings.json`, errors in `ReadyZoom.log` beside it.
+* Settings: `%APPDATA%\Ready Zoom and Record\settings.json`, errors in `ReadyZoomAndRecord.log` beside it.
 * Captures: `Pictures\Ready Zoom and Record`; recordings: `Videos\Ready Zoom and Record` (both changeable). Recordings are written to
   `%TEMP%\Ready Zoom and Record` until you save them.
 * Source: `src\`. Build with `build.cmd` (or `.\build.ps1`), which writes `bin\ReadyZoomAndRecord.exe`. It needs the .NET 10
