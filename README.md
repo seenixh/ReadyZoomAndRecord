@@ -103,8 +103,8 @@ Save as, Copy file or Discard.
 **GIF / WebM ▾** in that window saves the kept part in other formats:
 
 <p>
-  <img src="docs/screenshots/export-gif.png" width="49%" alt="Save as GIF: frame rate, width, colours, playback speed, dithering and loop">
-  <img src="docs/screenshots/export-webm.png" width="49%" alt="Save as WebM: resolution, quality, file size limit, frame rate, speed, sound, codec and encoding speed">
+  <img src="docs/screenshots/export-gif.png" width="49%" align="top" alt="Save as GIF: frame rate, width, colours, playback speed, dithering and loop">
+  <img src="docs/screenshots/export-webm.png" width="49%" align="top" alt="Save as WebM: resolution, quality, file size limit, frame rate, speed, sound, codec and encoding speed">
 </p>
 
 * **Animated GIF** (built in, nothing to install): frame rate 5–30 fps (shows how many frames that makes), width,
