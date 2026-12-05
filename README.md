@@ -1,10 +1,17 @@
 # Ready Zoom and Record
 
-Screen zoom, screen capture, screen recording and drawing on screen for Windows 10 and 11, a companion to Ready
-Launcher. It runs in the notification area (the tray). **Left-click the tray icon** for the menu with everything;
-right-click it for a short menu.
+<img src="docs/screenshots/capture-menu.png" align="right" width="330" alt="The capture menu that opens from the tray icon">
 
-![icon](app-icon-256.png)
+Screen zoom, screen capture, screen recording and drawing on screen for Windows 10 and 11, a companion to Ready
+Launcher. It runs in the notification area (the tray). **Left-click the tray icon** for the menu with everything
+(right); right-click it for a short menu.
+
+<img src="app-icon-256.png" width="96" alt="Ready Zoom and Record icon">
+
+<br clear="right">
+
+![Still zoom: the screen frozen at 2× with a circle, an arrow, a highlight and a tick drawn on it](docs/screenshots/still-zoom.png)
+*Still zoom at 2×, with the drawing toolbar along the top.*
 
 ## Install
 Download from [Releases](https://github.com/seenixh/ReadyZoomAndRecord/releases/latest):
@@ -44,9 +51,15 @@ shown as crisp blocks, and from 8× a grid appears between them. Move the mouse 
 toolbar (pen, highlighter, line, arrow, rectangle, ellipse, text, pixelate, eraser, 8 colors). Ctrl+C copies the view,
 Ctrl+S saves it, C copies the color under the mouse, F1 lists every key, and 9 jumps to the maximum zoom.
 
+![Still zoom at pixel level: every screen pixel is a block with a grid between them, and the position and colour under the mouse in the corner](docs/screenshots/pixel-zoom.png)
+*Pixel level (16×), with the grid and the position and colour of the pixel under the mouse (I shows or hides it).*
+
 **Live zoom** magnifies the live screen (1.5×–3×) while everything keeps working, full screen or as a lens that follows
 the mouse. Ctrl+Alt+wheel zooms and Esc stops. The picture no longer shakes while zooming: the magnifier only accepts
 whole-pixel areas, so it is shifted by the leftover fraction of a pixel each frame.
+
+![The live zoom lens magnifying the top of a chart three times while the rest of the screen stays normal](docs/screenshots/live-lens.png)
+*The live lens at 3×: it follows the mouse, and everything under it keeps working.*
 
 ## Screen capture
 Region (with a pixel loupe; arrow keys nudge the pointer by 1 px), full screen, window (click it), window from a list
@@ -55,7 +68,12 @@ Region (with a pixel loupe; arrow keys nudge the pointer by 1 px), full screen, 
 scrollbar are kept once rather than repeated), and **full web page** (the same, starting from the top of the page).
 An optional 3, 5 or 10 second delay is in the menu.
 
-After a capture, the **save menu** offers:
+![Selecting a region: the screen is dimmed except the selected card, with its size above it and a pixel loupe beside the pointer](docs/screenshots/region-select.png)
+*Selecting a region: its size is shown above it, and the loupe shows the pixels, position and colour under the pointer.*
+
+<img src="docs/screenshots/capture-result.png" align="right" width="430" alt="The save menu after a capture: Save, Save as, Copy, Print, Draw on it, Open in, Copy text and Pin to screen">
+
+After a capture, the **save menu** (right) offers:
 * **Save**: straight to your folder, using your file type (PNG, JPEG, BMP, TIFF, GIF) and name pattern
   (`{date} {time} {type} {window} {computer}`). Settings › Capture.
 * **Save as…**, **Copy**, **Print…** (fits the page, turned to landscape for wide pictures).
@@ -67,14 +85,27 @@ After a capture, the **save menu** offers:
 
 Settings › Capture › "After a capture" can skip the menu and save and/or copy straight away.
 
+<br clear="right">
+
 ## Screen recording
 Record a region, a window or the whole screen to MP4 at full resolution, at 60 or 30 fps. Optionally record the
 computer's sound, the microphone, or both (mixed). It counts down 3-2-1, then shows a small bar with the time, pause,
-stop and discard; the bar and the dashed frame around the area never appear in the video. When you stop, a window
-plays the recording; drag the ends of the bar (or press I and O) to **trim** it, then Save, Save as, Copy file or
-Discard.
+stop and discard; the bar and the dashed frame around the area never appear in the video.
+
+![Recording a region: a dashed frame around the area and a small bar above it with the time, pause, stop, discard, sound and size](docs/screenshots/recording.png)
+*Recording a region. The bar and the dashed frame are only on screen, not in the video.*
+
+When you stop, a window plays the recording; drag the ends of the bar (or press I and O) to **trim** it, then Save,
+Save as, Copy file or Discard.
+
+![The recording window: the video, a trim bar with both ends dragged in, "keeping 0:02.0 – 0:09.2", and the Save buttons](docs/screenshots/recording-editor.png)
 
 **GIF / WebM ▾** in that window saves the kept part in other formats:
+
+<p>
+  <img src="docs/screenshots/export-gif.png" width="49%" alt="Save as GIF: frame rate, width, colours, playback speed, dithering and loop">
+  <img src="docs/screenshots/export-webm.png" width="49%" alt="Save as WebM: resolution, quality, file size limit, frame rate, speed, sound, codec and encoding speed">
+</p>
 
 * **Animated GIF** (built in, nothing to install): frame rate 5–30 fps (shows how many frames that makes), width,
   number of colours (16–256), dithering, playback speed (0.5×–4×) and loop forever or play once. Each frame stores
@@ -92,12 +123,19 @@ Media Foundation, on the same GPU device. A 2560×1440 test recorded a steady 60
 Draws over the live screen (videos keep playing underneath) with the same tools. W toggles a whiteboard, K a
 blackboard, and Enter (or the camera button) captures the screen with your drawing and opens the save menu. Esc stops.
 
+![Drawing on screen: a circle round a chart's peak, arrows, a highlighted sentence, a box round a table row and a text note](docs/screenshots/draw.png)
+
 ## GPU or CPU
 **Settings › Graphics › Renderer.** GPU (default) draws still zoom with DirectX and runs live zoom on the Windows
 Magnification engine; CPU draws everything with GDI. **Graphics card** sets Windows' per-app GPU preference.
 Recording always uses the graphics card's video encoder.
 
-## Tray and startup
+## Settings, tray and startup
+Every option is in **Settings**: the gear in the capture menu, or **Settings…** when you right-click the tray icon.
+Changes apply straight away.
+
+![Settings, open at the Still zoom page: maximum zoom up to 16× pixels, starting zoom, zoom step and display options](docs/screenshots/settings.png)
+
 Closing or minimizing Settings keeps Ready Zoom and Record in the tray. **Start with Windows** adds a normal per-user Run entry
 (`ReadyZoomAndRecord.exe --tray`); no admin rights, services or scheduled tasks.
 
