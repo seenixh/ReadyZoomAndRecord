@@ -37,8 +37,22 @@ internal static class Updates
     public const string ExeName = "ReadyZoomAndRecord.exe";
     public const string ProductName = "Ready Zoom and Record";
 
-    /// <summary>Test aids (the test harness only): pretend to be another version / ask another address.</summary>
-    internal static string? FakeVersion, ApiOverride;
+    /// <summary>
+    /// Test aids: pretend to be another version / ask another address. Set by the test harness, or in Debug builds by the
+    /// READYZOOM_TEST_VERSION and READYZOOM_TEST_API environment variables (with READYZOOM_TEST_QUICK=1 for short waits),
+    /// for trying updates in the running app.
+    /// </summary>
+    internal static string? FakeVersion = DebugEnv("READYZOOM_TEST_VERSION"), ApiOverride = DebugEnv("READYZOOM_TEST_API");
+    internal static readonly bool Quick = DebugEnv("READYZOOM_TEST_QUICK") == "1";
+
+    static string? DebugEnv(string name)
+    {
+#if DEBUG
+        return Environment.GetEnvironmentVariable(name);
+#else
+        return null;
+#endif
+    }
 
     static readonly HttpClient http = MakeClient();
 

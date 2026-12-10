@@ -313,6 +313,7 @@ internal sealed class ImageEditorWindow : Window
     readonly Image img;
     double viewZoom = 1;
     readonly TextBlock zoomText = Kit.Label("100%", 13);
+    readonly MonitorInfo mon = Monitors.FromCursor();
 
     public ImageEditorWindow(App app, BitmapSource source)
     {
@@ -321,38 +322,45 @@ internal sealed class ImageEditorWindow : Window
         ThemeMode = ThemeMode.System;
         if (app.WindowIcon != null) Icon = app.WindowIcon;
         Topmost = true;
-        var work = SystemParameters.WorkArea;
-        Width = Math.Min(work.Width * 0.85, Math.Max(760, source.PixelWidth + 80));
-        Height = Math.Min(work.Height * 0.85, Math.Max(520, source.PixelHeight + 160));
-        WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        WindowStartupLocation = WindowStartupLocation.Manual;
         Background = new SolidColorBrush(Color.FromRgb(0x20, 0x20, 0x24));
 
         var s = app.Settings;
-        ann = new Annotator(s.PenTool, Annotator.ParseColor(s.PenColor), s.PenSize)
+        ann = new Annotator(s)
         {
             Zoom = () => viewZoom,
-            Pixelate = r => Annotator.PixelatedCopy(src, new Int32Rect((int)r.X, (int)r.Y, (int)Math.Ceiling(r.Width), (int)Math.Ceiling(r.Height))),
+            Pixelate = (r, block) => Annotator.PixelatedCopy(src, Annotator.PixelRect(r, 1), block),
+            Crop = r => Annotator.Cut(src, Annotator.PixelRect(r, 1)),
         };
         img = new Image { Source = src, Stretch = Stretch.Fill };
         content = new Grid { Width = src.PixelWidth, Height = src.PixelHeight, Background = Brushes.White };
         content.Children.Add(img);
-        content.Children.Add(ann.Ink);
+        content.Children.Add(ann.Surface);
         var host = new Border { Child = content, LayoutTransform = scale, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(20) };
         viewer = new ScrollViewer { Content = host, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
 
-        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        // The tools wrap onto more lines when the window is narrow; Done and Cancel keep their own column, so they always show.
+        var row = new WrapPanel();
         ann.AddTools(row);
         row.Children.Add(Kit.Separator());
-        row.Children.Add(Kit.IconButton(Icons.Minus, "Zoom out (Ctrl+wheel)", () => SetZoom(viewZoom / 1.25)));
         zoomText.MinWidth = 48; zoomText.TextAlignment = TextAlignment.Center;
-        row.Children.Add(zoomText);
-        row.Children.Add(Kit.IconButton(Icons.Plus, "Zoom in (Ctrl+wheel)", () => SetZoom(viewZoom * 1.25)));
-        row.Children.Add(Kit.Separator());
+        row.Children.Add(Kit.Row(
+            Kit.IconButton(Icons.Minus, "Zoom out (Ctrl+wheel)", () => SetZoom(viewZoom / 1.25)),
+            zoomText,
+            Kit.IconButton(Icons.Plus, "Zoom in (Ctrl+wheel)", () => SetZoom(viewZoom * 1.25))));
         var done = Kit.Button(Kit.Label("Done", 14), "Keep the drawing (Ctrl+Enter)", Done);
         done.Background = Kit.SelectedBrush; done.Tag = "selected"; done.Padding = new Thickness(14, 0, 14, 0);
-        row.Children.Add(done);
-        row.Children.Add(Kit.Button(Kit.Label("Cancel", 14), "Leave without the drawing (Esc)", () => { DialogResult = false; }));
-        var bar = Kit.Bar(row);
+        var actions = Kit.Row(done, Kit.Button(Kit.Label("Cancel", 14), "Leave without the drawing (Esc)", () => { DialogResult = false; }));
+        actions.VerticalAlignment = VerticalAlignment.Top;
+        actions.Margin = new Thickness(10, 0, 0, 0);
+        var top = new Grid();
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var tools = ann.WithOptions(row);
+        Grid.SetColumn(actions, 1);
+        top.Children.Add(tools);
+        top.Children.Add(actions);
+        var bar = Kit.Bar(top, HorizontalAlignment.Stretch);
         bar.Margin = new Thickness(8);
 
         var dock = new DockPanel();
@@ -361,17 +369,26 @@ internal sealed class ImageEditorWindow : Window
         dock.Children.Add(viewer);
         Content = dock;
 
+        // As wide as the toolbar needs (or the picture, if wider), within the screen it opens on.
+        bar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        double k = mon.Scale, workW = mon.Work.Width / k, workH = mon.Work.Height / k;
+        Width = Math.Min(workW * 0.96, Math.Max(Math.Max(760, src.PixelWidth / k + 80), bar.DesiredSize.Width + 40));
+        Height = Math.Min(workH * 0.92, Math.Max(520, src.PixelHeight / k + bar.DesiredSize.Height + 110));
+        MinWidth = 480;
+        MinHeight = 360;
+        SourceInitialized += (_, _) => CenterOnScreen();
+
         Loaded += (_, _) =>
         {
-            double k = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            double dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
             double fit = Math.Min((viewer.ActualWidth - 50) / src.PixelWidth, (viewer.ActualHeight - 50) / src.PixelHeight);
-            SetZoom(Math.Min(1 / k, fit));      // actual pixels when it fits, otherwise fit the window
+            SetZoom(Math.Min(1 / dpi, fit));      // actual pixels when it fits, otherwise fit the window
         };
         PreviewKeyDown += (_, e) =>
         {
             if (ann.IsTyping) return;
             var key = e.Key == Key.System ? e.SystemKey : e.Key;
-            if (key == Key.Escape) { e.Handled = true; DialogResult = false; return; }
+            if (key == Key.Escape) { e.Handled = true; if (!ann.Escape()) DialogResult = false; return; }
             if ((key == Key.Enter || key == Key.S) && (Keyboard.Modifiers & ModifierKeys.Control) != 0) { e.Handled = true; Done(); return; }
             if (ann.HandleKey(key, Keyboard.Modifiers)) e.Handled = true;
         };
@@ -383,11 +400,20 @@ internal sealed class ImageEditorWindow : Window
         };
         Closed += (_, _) =>
         {
-            s.PenTool = ann.Tool is DrawTool.Eraser or DrawTool.Pixelate ? DrawTool.Pen : ann.Tool;
-            s.PenColor = ann.Color.ToString();
-            s.PenSize = ann.Size;
+            ann.SaveTo(s);
             app.SaveSoon();
         };
+    }
+
+    /// <summary>Centred on the work area of the screen the mouse is on, never off its edges.</summary>
+    void CenterOnScreen()
+    {
+        var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        double k = mon.Scale;
+        int w = (int)Math.Round(Width * k), h = (int)Math.Round(Height * k);
+        var wa = mon.Work;
+        int x = wa.Left + Math.Max(0, (wa.Width - w) / 2), y = wa.Top + Math.Max(0, (wa.Height - h) / 2);
+        Native.SetWindowPos(hwnd, IntPtr.Zero, x, y, Math.Min(w, wa.Width), Math.Min(h, wa.Height), Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
     }
 
     void SetZoom(double z)
@@ -404,6 +430,7 @@ internal sealed class ImageEditorWindow : Window
     {
         ann.CommitText();
         if (!ann.HasDrawings) { DialogResult = false; return; }
+        content.UpdateLayout();
         var rtb = new RenderTargetBitmap(src.PixelWidth, src.PixelHeight, 96, 96, PixelFormats.Pbgra32);
         rtb.Render(content);
         rtb.Freeze();

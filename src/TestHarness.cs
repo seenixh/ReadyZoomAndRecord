@@ -32,6 +32,7 @@ internal static class TestHarness
                 "--test-update" => Update(args),
                 "--test-fitimage" => FitImage(args),
                 "--test-fitmp4" => FitMp4(args),
+                "--test-player" => Player(args),
                 "--test-fitgif" => FitGif(args),
                 _ => 2,
             };
@@ -64,9 +65,99 @@ internal static class TestHarness
             await VideoTrim.RunAsync(sf, df, TimeSpan.FromSeconds(start), TimeSpan.FromSeconds(end), null);
             return $"ok source {props.Duration.TotalSeconds:0.00}s";
         });
-        string r = t.GetAwaiter().GetResult();
+        string r = t.GetAwaiter().GetResult() + "; " + SourceFree(src);
         Write(dst, r);
         return r.StartsWith("ok") ? 0 : 1;
+    }
+
+    /// <summary>
+    /// Whether nothing holds <paramref name="path"/> open any more (what deleting the temporary recording needs),
+    /// checked for 3 seconds without forcing a garbage collection.
+    /// </summary>
+    static string SourceFree(string path) => SourceFreeAsync(path).GetAwaiter().GetResult();
+
+    static async System.Threading.Tasks.Task<string> SourceFreeAsync(string path, double seconds = 3)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+                return $"source free after {sw.Elapsed.TotalSeconds:0.0}s";
+            }
+            catch (IOException) when (sw.Elapsed.TotalSeconds < seconds) { await System.Threading.Tasks.Task.Delay(250); }
+            catch (IOException) { return $"source still open after {seconds:0}s"; }
+        }
+    }
+
+    // --test-player in.mp4 out.mp4 limitMB fit|reader|storage|copy: like the recording window. A player has the video
+    // open (paused), then it is re-encoded to fit (or only read, or copied), the window closes, and the source is
+    // checked for 10 s and again after a garbage collection. With "fit" Windows' transcoder holds the source until
+    // the collection, which is why TempRecordings.Remove collects before giving up.
+    static int Player(string[] args)
+    {
+        string result = "error: nothing ran";
+        var th = new Thread(() =>
+        {
+            var d = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+            SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(d));
+            d.BeginInvoke(async () =>
+            {
+                try
+                {
+                    var player = new System.Windows.Controls.MediaElement
+                    {
+                        LoadedBehavior = System.Windows.Controls.MediaState.Manual, UnloadedBehavior = System.Windows.Controls.MediaState.Manual,
+                        ScrubbingEnabled = true,
+                    };
+                    var w = new System.Windows.Window
+                    {
+                        Width = 320, Height = 200, Left = -20000, Top = -20000, ShowInTaskbar = false, ShowActivated = false,
+                        WindowStyle = System.Windows.WindowStyle.None, Content = player,
+                    };
+                    w.Closed += (_, _) => player.Close();
+                    w.Show();
+                    var opened = new System.Threading.Tasks.TaskCompletionSource();
+                    player.MediaOpened += (_, _) => { player.Pause(); player.Position = TimeSpan.Zero; opened.TrySetResult(); };
+                    player.MediaFailed += (_, e) => opened.TrySetException(e.ErrorException);
+                    player.Source = new Uri(args[1]);
+                    player.Play();
+                    await opened.Task;
+                    await System.Threading.Tasks.Task.Delay(500);
+                    switch (args[4])
+                    {
+                        case "fit":            // the length read as the recording window does: from the player
+                            var info = new VideoInfo(1280, 720, 60, true, player.NaturalDuration.TimeSpan);
+                            await Mp4Fit.RunAsync(args[1], args[2], TimeSpan.Zero, info.Duration, info, (long)(D(args[3]) * 1024 * 1024), null, null, default);
+                            break;
+                        case "reader":         // only Media Foundation's source reader
+                            using (var r = new MfReader(args[1])) { _ = r.Duration; }
+                            break;
+                        case "storage":        // only a StorageFile and its stream
+                            var sf = await Windows.Storage.StorageFile.GetFileFromPathAsync(args[1]);
+                            using (var s = await sf.OpenReadAsync()) { await Windows.Media.MediaProperties.MediaEncodingProfile.CreateFromStreamAsync(s); }
+                            break;
+                        default: File.Copy(args[1], args[2], true); break;
+                    }
+                    w.Close();
+                    string before = await SourceFreeAsync(args[1], 10);
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                    string after = await SourceFreeAsync(args[1]);
+                    result = $"ok {args[4]}: {before}; after a garbage collection: {after}";
+                }
+                catch (Exception ex) { result = "error: " + ex; }
+                finally { d.InvokeShutdown(); }
+            });
+            System.Windows.Threading.Dispatcher.Run();
+        });
+        th.SetApartmentState(ApartmentState.STA);
+        th.Start();
+        th.Join();
+        Write(args[2], result);
+        return result.StartsWith("ok") ? 0 : 1;
     }
 
     // --test-ocr picture.png out.txt
@@ -217,6 +308,7 @@ internal static class TestHarness
         double last = 0;
         var lines = new System.Collections.Generic.List<string>();
         var res = Mp4Fit.RunAsync(args[1], args[2], start, end, info, limit, v => last = v, m => lines.Add(m), default).GetAwaiter().GetResult();
+        string free = SourceFree(args[1]);
         string got;
         using (var r = new MfReader(args[2]))
         {
@@ -225,7 +317,7 @@ internal static class TestHarness
             got = $"file {r.Width}x{r.Height} {r.Duration.TotalSeconds:0.00}s {frames} frames";
         }
         Write(args[2], $"{(res.Fits ? "ok" : "over")} {res.Bytes / 1024} KB of {limit / 1024} KB: plan {plan.Width}x{plan.Height} {plan.Fps}fps {plan.VideoKbps}k+{plan.AudioKbps}k; " +
-                       $"result {res.Width}x{res.Height} {res.Fps}fps {res.VideoKbps}k in {res.Attempts} tries, {sw.Elapsed.TotalSeconds:0.0}s, progress {last:0.00}; {got}" +
+                       $"result {res.Width}x{res.Height} {res.Fps}fps {res.VideoKbps}k in {res.Attempts} tries, {sw.Elapsed.TotalSeconds:0.0}s, progress {last:0.00}; {got}; {free}" +
                        Environment.NewLine + string.Join(Environment.NewLine, lines));
         return res.Fits ? 0 : 1;
     }

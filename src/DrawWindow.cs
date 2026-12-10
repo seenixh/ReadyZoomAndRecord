@@ -58,18 +58,23 @@ internal sealed class DrawWindow : Window
         Width = mon.Bounds.Width / mon.Scale; Height = mon.Bounds.Height / mon.Scale;
 
         var s = app.Settings;
-        ann = new Annotator(s.PenTool, Annotator.ParseColor(s.PenColor), s.PenSize) { Message = ShowOsd };
+        ann = new Annotator(s)
+        {
+            Message = ShowOsd,
+            Pixelate = (r, block) => Grab(r) is { } g ? Annotator.PixelatedCopy(g, new Int32Rect(0, 0, g.PixelWidth, g.PixelHeight), block) : null,
+            Crop = Grab,
+        };
         root.Background = Clear;
-        root.Children.Add(ann.Ink);
+        root.Children.Add(ann.Surface);
 
-        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        var row = new WrapPanel();
         ann.AddTools(row);
         row.Children.Add(Kit.Separator());
         row.Children.Add(Kit.IconButton(Icons.Board, "Whiteboard / blackboard / see-through (W, K)", NextBoard));
         row.Children.Add(Kit.IconButton(Icons.Camera, "Capture the screen with your drawing (Enter)", CaptureScreen));
         row.Children.Add(Kit.IconButton(Icons.Close, "Stop drawing (Esc)", Close));
-        toolbar = Kit.Bar(row);
-        toolbar.Margin = new Thickness(0, 14, 0, 0);
+        toolbar = Kit.Bar(ann.WithOptions(row));
+        toolbar.Margin = new Thickness(14, 14, 14, 0);
         root.Children.Add(toolbar);
 
         osd = new Border
@@ -97,9 +102,7 @@ internal sealed class DrawWindow : Window
         Closed += (_, _) =>
         {
             if (Current == this) Current = null;
-            s.PenTool = ann.Tool is DrawTool.Eraser or DrawTool.Pixelate ? DrawTool.Pen : ann.Tool;
-            s.PenColor = ann.Color.ToString();
-            s.PenSize = ann.Size;
+            ann.SaveTo(s);
             app.SaveSoon();
         };
     }
@@ -113,7 +116,7 @@ internal sealed class DrawWindow : Window
         e.Handled = true;
         switch (key)
         {
-            case Key.Escape: Close(); return;
+            case Key.Escape: if (!ann.Escape()) Close(); return;
             case Key.Enter: CaptureScreen(); return;
             case Key.W when mods == ModifierKeys.None: SetBoard(board == 1 ? 0 : 1); return;
             case Key.K when mods == ModifierKeys.None: SetBoard(board == 2 ? 0 : 2); return;
@@ -150,6 +153,28 @@ internal sealed class DrawWindow : Window
         }
         catch (Exception ex) { Log.Error("draw capture", ex); toolbar.Visibility = Visibility.Visible; }
         finally { capturing = false; }
+    }
+
+    /// <summary>The live screen under a rectangle (this window left out), for pixelate and copy a part.</summary>
+    System.Windows.Media.Imaging.BitmapSource? Grab(Rect r)
+    {
+        if (board != 0)
+        {
+            ShowOsd("Pixelate and copy a part work on the screen, not on the whiteboard or blackboard", 2.4);
+            return null;
+        }
+        double k = mon.Scale;
+        var px = new RECT(mon.Bounds.Left + (int)Math.Floor(r.X * k), mon.Bounds.Top + (int)Math.Floor(r.Y * k),
+            mon.Bounds.Left + (int)Math.Ceiling(r.Right * k), mon.Bounds.Top + (int)Math.Ceiling(r.Bottom * k));
+        if (px.Width <= 0 || px.Height <= 0 || hwnd == IntPtr.Zero) return null;
+        try
+        {
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            try { DwmFlush(); } catch { }
+            return Capture.Screen(px).Bitmap;
+        }
+        catch (Exception ex) { Log.Error("draw grab", ex); return null; }
+        finally { SetWindowDisplayAffinity(hwnd, WDA_NONE); }
     }
 
     void ShowOsd(string text, double seconds)

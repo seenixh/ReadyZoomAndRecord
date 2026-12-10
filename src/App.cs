@@ -78,25 +78,16 @@ internal sealed class App : Application
         AutoStart.Apply(Settings.StartWithWindows);
         GpuInfo.ApplyPreference(Settings.Gpu);
         Settings.Save();          // keeps any moves made while loading (e.g. folders renamed with the app)
-        _ = Task.Run(() =>
-        {
-            // Unsaved temporary recordings older than three days.
-            try
-            {
-                string dir = Path.Combine(Path.GetTempPath(), "Ready Zoom and Record");
-                if (Directory.Exists(dir))
-                    foreach (var f in Directory.EnumerateFiles(dir, "Recording *.mp4"))
-                        if (File.GetLastWriteTime(f) < DateTime.Now.AddDays(-3)) try { File.Delete(f); } catch { }
-            }
-            catch { }
-        });
+        _ = Task.Run(TempRecordings.CleanUp);
 
         bool trayStart = args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase));
         bool updated = args.Any(a => a.Equals("--updated", StringComparison.OrdinalIgnoreCase));
+        bool silently = args.Any(a => a.Equals("--silent", StringComparison.OrdinalIgnoreCase));
         CleanUpAfterUpdate();
         StartUpdateChecks();
         string? cmd = Program.CommandFrom(args);
-        if (updated) tray?.ShowTip("Updated", $"Ready Zoom and Record is now version {Updates.CurrentText}.", () => ShowSettings("Updates"));
+        if (updated && silently) Log.Write($"updated to version {Updates.CurrentText} automatically");
+        else if (updated) tray?.ShowTip("Updated", $"Ready Zoom and Record is now version {Updates.CurrentText}.", () => ShowSettings("Updates"));
         else if (cmd != null) RunCommand(cmd);
         else if (!trayStart && !Settings.StartInTray) ShowSettings();
         else if (!trayStart && !Settings.TrayTipShown) TrayTip();
@@ -120,15 +111,18 @@ internal sealed class App : Application
         t.Start();
     }
 
-    /// <summary>Checks GitHub about once a day (if allowed), quietly; a tray message says when there's something new.</summary>
+    /// <summary>
+    /// Checks GitHub about once a day (if allowed), quietly. Something new is installed with nothing shown (if allowed),
+    /// otherwise a tray message says so.
+    /// </summary>
     void StartUpdateChecks()
     {
-        updateTimer.Interval = TimeSpan.FromSeconds(30);
+        updateTimer.Interval = TimeSpan.FromSeconds(Updates.Quick ? 3 : 30);
         updateTimer.Tick += async (_, _) =>
         {
             updateTimer.Interval = TimeSpan.FromHours(3);
             if (!Settings.CheckForUpdates) return;
-            if (Settings.LastUpdateCheck is DateTime last && DateTime.Now - last < TimeSpan.FromHours(20)) return;
+            if (!Updates.Quick && Settings.LastUpdateCheck is DateTime last && DateTime.Now - last < TimeSpan.FromHours(20)) return;
             await CheckForUpdatesAsync(quiet: true);
         };
         updateTimer.Start();
@@ -147,7 +141,10 @@ internal sealed class App : Application
                 AvailableUpdate = u;
                 UpdateFound?.Invoke();
                 if (quiet && u.VersionText != Settings.SkipVersion)
-                    tray?.ShowTip("Update available", $"Ready Zoom and Record {u.VersionText} is ready (you have {Updates.CurrentText}).\nClick to see what's new.", () => ShowSettings("Updates"));
+                {
+                    if (Settings.InstallUpdatesAutomatically && u.ExeUrl != null && u.Version != silentFailed) _ = DownloadSilentlyAsync(u);
+                    else TellAboutUpdate(u);
+                }
             }
             else AvailableUpdate = null;
             return u;
@@ -160,15 +157,90 @@ internal sealed class App : Application
         }
     }
 
-    /// <summary>Puts a downloaded, checked update in place and restarts into it. Returns what went wrong, or null (and the app exits).</summary>
-    public string? ApplyUpdate(string downloaded)
+    void TellAboutUpdate(UpdateInfo u) =>
+        tray?.ShowTip("Update available", $"Ready Zoom and Record {u.VersionText} is ready (you have {Updates.CurrentText}).\nClick to see what's new.", () => ShowSettings("Updates"));
+
+    // ---- updates that install themselves, with nothing shown
+
+    string? silentFile;                 // downloaded and checked, waiting for a quiet moment
+    Version? silentVersion, silentFailed;
+    bool silentDownloading;
+    DispatcherTimer? silentTimer;
+
+    /// <summary>True while an update is downloaded and waiting to go in at a quiet moment.</summary>
+    public bool UpdateWaiting => silentFile != null;
+
+    /// <summary>Downloads and checks the new version in the background, then waits for a quiet moment to put it in.</summary>
+    async Task DownloadSilentlyAsync(UpdateInfo u)
+    {
+        if (silentDownloading || (silentFile != null && silentVersion == u.Version)) return;
+        silentDownloading = true;
+        try
+        {
+            string file = await Updates.DownloadAsync(u, null, default);
+            if (silentFile != null && !string.Equals(silentFile, file, StringComparison.OrdinalIgnoreCase))
+                try { File.Delete(silentFile); } catch { }     // an older one still waiting
+            silentFile = file;
+            silentVersion = u.Version;
+            Log.Write($"update {u.VersionText} downloaded; it goes in at a quiet moment");
+            UpdateFound?.Invoke();
+            if (silentTimer == null)
+            {
+                silentTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(Updates.Quick ? 2 : 60) };
+                silentTimer.Tick += (_, _) => InstallIfQuiet();
+            }
+            silentTimer.Start();
+        }
+        catch (Exception ex)
+        {
+            Log.Error("automatic update download", ex);     // tried again at the next check
+        }
+        finally { silentDownloading = false; }
+    }
+
+    /// <summary>
+    /// A quiet moment: nothing recording, zooming or capturing, no window of the app open (a pinned picture, the settings,
+    /// a recording waiting to be saved) and nobody at the keyboard or mouse for a few minutes. Restarting then loses nothing.
+    /// </summary>
+    bool QuietMoment() =>
+        !Exiting && !busy && recorder == null && LiveZoom.Active == null
+        && !Windows.OfType<Window>().Any(w => w.IsVisible)
+        && Native.IdleTime() >= TimeSpan.FromSeconds(Updates.Quick ? 5 : 180);
+
+    void InstallIfQuiet()
+    {
+        if (silentFile == null || !Settings.InstallUpdatesAutomatically || !Settings.CheckForUpdates) { silentTimer?.Stop(); return; }
+        if (!QuietMoment()) return;
+        silentTimer?.Stop();
+        string file = silentFile;
+        silentFile = null;
+        string? error = ApplyUpdate(file, silently: true);         // on success the app restarts into the new version
+        if (error == null) return;
+        // It can't go in by itself (the folder can't be written to, say): from now on the update is offered the usual way.
+        Log.Write("automatic update: " + error);
+        silentFailed = silentVersion;
+        try { File.Delete(file); } catch { }
+        UpdateFound?.Invoke();
+        if (AvailableUpdate is { } u) TellAboutUpdate(u);
+    }
+
+    /// <summary>
+    /// Puts a downloaded, checked update in place and restarts into it. Returns what went wrong, or null (and the app exits).
+    /// <paramref name="silently"/>: the new version starts in the tray with no message.
+    /// </summary>
+    public string? ApplyUpdate(string downloaded, bool silently = false)
     {
         if (recorder != null) return "Stop the recording first, then update.";
         string exe = Environment.ProcessPath ?? "";
         if (exe.Length == 0) return "This copy's location couldn't be found.";
         string? problem = Updates.Install(downloaded, exe);
         if (problem != null) return problem;
-        try { Process.Start(new ProcessStartInfo(exe, "--restart --updated") { UseShellExecute = false }); }
+        if (silentFile != null && !string.Equals(silentFile, downloaded, StringComparison.OrdinalIgnoreCase))
+        {
+            try { File.Delete(silentFile); } catch { }    // one waiting for a quiet moment isn't needed now
+            silentFile = null;
+        }
+        try { Process.Start(new ProcessStartInfo(exe, silently ? "--restart --tray --updated --silent" : "--restart --updated") { UseShellExecute = false }); }
         catch (Exception ex)
         {
             Updates.Restore(exe);
@@ -645,7 +717,7 @@ internal sealed class App : Application
         if (discardRecording)
         {
             discardRecording = false;
-            try { File.Delete(rec.FilePath); } catch { }
+            TempRecordings.Remove(rec.FilePath);
             return;
         }
         if (error != null) { tray?.ShowTip("Recording failed", error); return; }
@@ -675,7 +747,7 @@ internal sealed class App : Application
                     VideoInfo vi;
                     using (var r = new MfReader(rec.FilePath)) vi = new VideoInfo(rec.Width, rec.Height, s.RecordFps, s.RecordSystemAudio || s.RecordMic, r.Duration);
                     var fit = await Mp4Fit.RunAsync(rec.FilePath, dest, TimeSpan.Zero, vi.Duration, vi, limit, null, null, default);
-                    try { File.Delete(rec.FilePath); } catch { }
+                    TempRecordings.Remove(rec.FilePath);
                     NotifySaved(dest, (fit.Fits ? $"Under {SizeText.Bytes(limit)}: " : $"Couldn't get under {SizeText.Bytes(limit)}: ") + fit.Describe(vi));
                     return;
                 }

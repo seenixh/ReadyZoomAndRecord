@@ -18,7 +18,10 @@ Download from [Releases](https://github.com/seenixh/ReadyZoomAndRecord/releases/
 
 * **ReadyZoomAndRecord-*version*-Setup.exe** installs it for your Windows account only, in
   `%LOCALAPPDATA%\Programs\Ready Zoom and Record`, with a Start menu shortcut. No administrator needed; uninstall it from
-  Windows Settings › Apps.
+  Windows Settings › Apps. It's a silent installer: it asks nothing, shows only its progress for a few seconds and starts
+  the app (over an installed copy, it closes that copy first and starts the new one in the tray). The usual Inno Setup
+  switches still work: `/VERYSILENT` shows nothing at all and `/SILENT` only the progress (neither starts the app),
+  `/TASKS="desktopicon"` adds a desktop shortcut, `/DIR="folder"` installs somewhere else.
 * **ReadyZoomAndRecord.exe** is the program on its own: put it in any folder and run it.
 
 Both include .NET, so nothing else needs installing. Windows 10 (version 2004 or later) or Windows 11, 64-bit. The files
@@ -48,7 +51,7 @@ Window from list, last region, full web page, record window and record screen ha
 ## Zoom
 **Still zoom** freezes the monitor under the mouse. Zoom from 1.5× up to **pixel level (16×)**: from 4× pixels are
 shown as crisp blocks, and from 8× a grid appears between them. Move the mouse to look around, and draw with the
-toolbar (pen, highlighter, line, arrow, rectangle, ellipse, text, pixelate, eraser, 8 colors). Ctrl+C copies the view,
+toolbar (see [Drawing](#drawing)). Ctrl+C copies the view,
 Ctrl+S saves it, C copies the color under the mouse, F1 lists every key, and 9 jumps to the maximum zoom.
 
 ![Still zoom at pixel level: every screen pixel is a block with a grid between them, and the position and colour under the mouse in the corner](docs/screenshots/pixel-zoom.png)
@@ -77,7 +80,8 @@ After a capture, the **save menu** (right) offers:
 * **Save**: straight to your folder, using your file type (PNG, JPEG, BMP, TIFF, GIF) and name pattern
   (`{date} {time} {type} {window} {computer}`). Settings › Capture.
 * **Save as…**, **Copy**, **Print…** (fits the page, turned to landscape for wide pictures).
-* **Draw on it**: the same drawing tools, including text and pixelate for hiding private details.
+* **Draw on it**: the same [drawing tools](#drawing), including pixelate for hiding private details and copying a
+  part of the picture. The window fits the whole toolbar, and Done and Cancel are always visible.
 * **Open in ▾**: picture apps found on this PC (Paint, Paint.NET, Photoshop, GIMP and whatever Windows offers in
   "Open with" for PNG files) plus any you add. Choose which show in Settings › Capture.
 * **Copy text**: reads the text in the picture with Windows' own offline text recognition.
@@ -138,6 +142,38 @@ blackboard, and Enter (or the camera button) captures the screen with your drawi
 
 ![Drawing on screen: a circle round a chart's peak, arrows, a highlighted sentence, a box round a table row and a text note](docs/screenshots/draw.png)
 
+## Drawing
+Still zoom, draw on screen and **Draw on it** share one toolbar. In a narrow window it wraps onto more rows, so no
+button is ever hidden. A second row shows the options for the tool, or for the drawing you have selected.
+
+* **Select and move** (V): click a drawing to select it and drag to move it. The colour, thickness and options then
+  change that drawing; Delete removes it.
+* **Pen, highlighter, line, arrow, rectangle, ellipse.** **Fill** colours the inside of rectangles, ellipses and pen
+  shapes, at 100, 75, 50 or 25 % opacity. The highlighter has its own opacity, from 20 to 80 %. Shift makes squares,
+  circles and 45° lines.
+* **Text** (T): click and type. Enter starts a new line; Esc, Ctrl+Enter or a click outside finishes. Click a text
+  again to change it, and drag it (or its edge while typing) to move it. Font, size, bold, italic, underline
+  (Ctrl+B / I / U), bullets or numbering, shadow, and a background colour with its own opacity; they apply to the whole
+  text. In a list Enter starts the next bullet or number, and numbers stay in order when a line is added in between.
+* **Pixelate** (X): light, medium, heavy or very heavy. A pixelated area can be moved, and it pixelates what is under it.
+* **Copy a part** (M): drag a rectangle, or draw a loop freehand, round part of the picture, then drag the copy
+  wherever you want it. It can have a border (set by the colour and thickness buttons) and a shadow.
+* **Eraser** (E): click or drag over drawings to remove them.
+* **Colours**: eight, plus your own. ⊕ opens a colour picker (or type a hex code), and *Add to the bar* keeps the
+  colour on the toolbar (up to 12). Right-click one of your colours to remove it.
+
+Pixelate and copy a part use the picture under the drawing, so on screen they don't work over the whiteboard or
+blackboard.
+
+| Key | Does |
+|---|---|
+| V, P, H, L, A, R, O, T, X, M, E | Select, pen, highlighter, line, arrow, rectangle, ellipse, text, pixelate, copy a part, eraser |
+| 1–8 | The eight colours |
+| [ / ] | Thinner / thicker (text: smaller / bigger) |
+| Ctrl+Z / Ctrl+Y | Undo / redo |
+| Delete | Removes the selected drawing, or every drawing when none is selected |
+| Esc | Closes a list, finishes the text or drops the selection; with none of those, closes |
+
 ## GPU or CPU
 **Settings › Graphics › Renderer.** GPU (default) draws still zoom with DirectX and runs live zoom on the Windows
 Magnification engine; CPU draws everything with GDI. **Graphics card** sets Windows' per-app GPU preference.
@@ -166,14 +202,18 @@ ReadyZoomAndRecord.exe --draw | --settings | --tray | --exit
 **Settings › Updates** shows the version, checks GitHub for a newer release and installs it: it downloads the release's
 `ReadyZoomAndRecord.exe`, checks its size, its SHA-256 against GitHub's and that it really is a newer Ready Zoom and Record,
 then swaps it in for the running copy and restarts (settings are kept). This works for installed and stand-alone copies alike.
-With **Check for updates automatically** on, it looks once a day and says in the tray when there's something new; nothing is
-downloaded until you choose to. A check is one request to GitHub's releases API and sends nothing about you.
+With **Check for updates automatically** on, it looks once a day. With **Install updates by themselves** on (the default),
+a new version is downloaded and checked in the background and swapped in with nothing shown: only when the PC has been
+left alone for a few minutes and nothing of Ready Zoom and Record is open or recording, so nothing is lost. The app restarts
+in the tray. Switch it off and a tray message says when there's something new instead, with nothing downloaded until you
+choose to. A version you skipped is never installed. A check is one request to GitHub's releases API and sends nothing about you.
 The same page links to this repository, its releases and issues.
 
 ## Files
 * Settings: `%APPDATA%\Ready Zoom and Record\settings.json`, errors in `ReadyZoomAndRecord.log` beside it.
 * Captures: `Pictures\Ready Zoom and Record`; recordings: `Videos\Ready Zoom and Record` (both changeable). Recordings are written to
-  `%TEMP%\Ready Zoom and Record` until you save them.
+  `%TEMP%\Ready Zoom and Record` until you save them, and removed from there once saved or discarded (one still open in
+  another app goes the next time Ready Zoom and Record starts; one never saved, after three days).
 * Source: `src\`. Build with `build.cmd` (or `.\build.ps1`), which writes `bin\ReadyZoomAndRecord.exe`. It needs the .NET 10
   SDK to build and the .NET 10 Desktop Runtime to run; `.\build.ps1 -SelfContained` makes a bigger exe that doesn't.
 * `.\release.ps1` makes a release in `dist\<version>\`: the installer (with [Inno Setup 6](https://jrsoftware.org/isinfo.php),
@@ -185,8 +225,10 @@ The same page links to this repository, its releases and issues.
   `--test-scroll out.png`, `--test-ocr picture.png out`, `--test-winsnap out.png`, `--test-editors out`,
   `--test-gif in.mp4 out.gif fps width colours dither(0/1) speed start end`,
   `--test-webm in.mp4 out.webm height kbps sizeMB audio(0/1) vp9|vp8 gpu(0/1) speed start end`,
-  `--test-update pretendVersion out scratch.exe` (downloads the latest release and swaps it in for a scratch copy),
+  `--test-update pretendVersion out scratch.exe [apiUrl]` (downloads the latest release and swaps it in for a scratch copy),
   `--test-fitimage in.png out.(png|jpg|bmp|tif|gif) limitKB [jpegQuality]`, `--test-fitmp4 in.mp4 out.mp4 limitMB start end [fps]`,
   `--test-fitgif in.mp4 out.gif limitMB fps width start end`.
   Each writes its result to a `.txt` next to the output. `READYZOOM_FRAME_DUMP=file.png` makes the CPU live renderer
-  save one frame.
+  save one frame. In Debug builds, `READYZOOM_TEST_VERSION=1.1.9`, `READYZOOM_TEST_API=<url of a release's JSON>` and
+  `READYZOOM_TEST_QUICK=1` let the running app find and install an update from a local server within seconds (on a
+  scratch copy of the build folder, since the update replaces its exe).

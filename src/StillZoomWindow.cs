@@ -85,19 +85,19 @@ internal sealed class StillZoomWindow : Window
         Cursor = Cursors.Cross;
         if (app.WindowIcon != null) Icon = app.WindowIcon;
 
-        ann = new Annotator(S.PenTool, Annotator.ParseColor(S.PenColor), S.PenSize)
+        ann = new Annotator(S)
         {
             Zoom = () => zoom,
             Message = ShowOsd,
             DrawingStarted = () => { if (!panLocked) LockPan(true); },
-            Pixelate = r => Annotator.PixelatedCopy(cap.Bitmap, new Int32Rect((int)(r.X * PxPerDip), (int)(r.Y * PxPerDip),
-                (int)Math.Ceiling(r.Width * PxPerDip), (int)Math.Ceiling(r.Height * PxPerDip))),
+            Pixelate = (r, block) => Annotator.PixelatedCopy(cap.Bitmap, Annotator.PixelRect(r, PxPerDip), block),
+            Crop = r => Annotator.Cut(cap.Bitmap, Annotator.PixelRect(r, PxPerDip)),
         };
 
         image.Source = cap.Bitmap;
         UpdateScaling();
         content.Children.Add(image);
-        content.Children.Add(ann.Ink);
+        content.Children.Add(ann.Surface);
         content.RenderTransform = xf;
         viewport.Children.Add(content);
         root.Children.Add(viewport);
@@ -135,7 +135,7 @@ internal sealed class StillZoomWindow : Window
         SourceInitialized += OnSourceInitialized;
         ContentRendered += (_, _) => contentRendered = true;
         Activated += (_, _) => { activatedOnce = true; Confine(); };
-        Deactivated += (_, _) => { Unconfine(); if (activatedOnce && !closing && !dialogOpen) CloseNow(); };
+        Deactivated += (_, _) => { Unconfine(); if (activatedOnce && !closing && !dialogOpen && !ann.MenuOpen) CloseNow(); };
         PreviewKeyDown += OnKeyDown;
         PreviewMouseWheel += OnWheel;
         PreviewMouseRightButtonDown += OnRightDown;
@@ -324,7 +324,7 @@ internal sealed class StillZoomWindow : Window
         Unconfine();
         toolbar.Visibility = help.Visibility = info.Visibility = grid.Visibility = Visibility.Collapsed;
         osd.Opacity = 0;
-        ann.Ink.IsHitTestVisible = false;
+        ann.Surface.IsHitTestVisible = false;
         if (!S.StillAnimate || !uncloaked) { CloseNow(); return; }
         zoomTarget = 1.0;      // glide back to the real screen, then close (see OnRendering)
     }
@@ -343,9 +343,7 @@ internal sealed class StillZoomWindow : Window
         CompositionTarget.Rendering -= OnRendering;
         Unconfine();
         if (Current == this) Current = null;
-        S.PenTool = ann.Tool is DrawTool.Eraser or DrawTool.Pixelate ? DrawTool.Pen : ann.Tool;
-        S.PenColor = ann.Color.ToString();
-        S.PenSize = ann.Size;
+        ann.SaveTo(S);
         app.SaveSoon();
         if (prevForeground != IntPtr.Zero && IsWindow(prevForeground)) SetForegroundWindow(prevForeground);
     }
@@ -363,7 +361,8 @@ internal sealed class StillZoomWindow : Window
         switch (key)
         {
             case Key.Escape:
-                if (help.Visibility == Visibility.Visible) help.Visibility = Visibility.Collapsed; else BeginClose();
+                if (help.Visibility == Visibility.Visible) help.Visibility = Visibility.Collapsed;
+                else if (!ann.Escape()) BeginClose();
                 return;
             case Key.F1: ToggleHelp(); return;
             case Key.OemQuestion when shift: ToggleHelp(); return;
@@ -502,13 +501,15 @@ internal sealed class StillZoomWindow : Window
             ("Left drag", "Draw with the current tool"),
             ("Space", "Lock or unlock panning (drawing locks it)"),
             ("Right-click", "Unlock panning, or exit"),
+            ("V", "Select and move: drag any drawing, double-click a text to change it"),
             ("P  H  L  A  R  O", "Pen, highlighter, line, arrow, rectangle, ellipse"),
-            ("T  ·  X  ·  E", "Text  ·  pixelate  ·  eraser"),
+            ("T  ·  X  ·  M  ·  E", "Text  ·  pixelate  ·  copy a part  ·  eraser"),
+            ("Enter  ·  Esc", "New line in a text  ·  finish the text"),
             ("1 – 8", "Red, orange, yellow, green, blue, purple, white, black"),
             ("[  ]  ·  Ctrl+wheel", "Thinner or thicker"),
             ("Shift while drawing", "Straight angles, squares and circles"),
             ("Ctrl+Z  ·  Ctrl+Y", "Undo  ·  redo"),
-            ("Delete", "Erase all drawings"),
+            ("Delete", "Delete the selected drawing, or all drawings"),
             ("Ctrl+C", "Copy the zoomed view"),
             ("Ctrl+S  ·  Ctrl+Shift+S", "Save the view to your folder  ·  choose where"),
             ("C  ·  I", "Copy the color under the mouse  ·  show pixel position and color"),
@@ -546,7 +547,7 @@ internal sealed class StillZoomWindow : Window
 
     Border BuildToolbar()
     {
-        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        var row = new WrapPanel();
         ann.AddTools(row);
         row.Children.Add(Kit.Separator());
         lockButton = Kit.IconButton(Icons.Lock, "Lock panning (Space)", () => { if (panLocked) UnlockPan(); else LockPan(false); });
@@ -562,8 +563,8 @@ internal sealed class StillZoomWindow : Window
         row.Children.Add(Kit.Separator());
         row.Children.Add(Kit.TextButton("?", "All keys (F1)", ToggleHelp));
         row.Children.Add(Kit.IconButton(Icons.Close, "Exit still zoom (Esc)", BeginClose));
-        var bar = Kit.Bar(row);
-        bar.Margin = new Thickness(0, 14, 0, 0);
+        var bar = Kit.Bar(ann.WithOptions(row));
+        bar.Margin = new Thickness(14, 14, 14, 0);
         return bar;
     }
 }

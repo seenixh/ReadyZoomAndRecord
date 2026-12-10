@@ -22,5 +22,8 @@ internal static class Icons
     public const string Save = "M8,2.5 V10 M4.8,7 L8,10.2 L11.2,7 M2.5,11.5 V13.5 H13.5 V11.5";
     public const string Minus = "M3.5,8 H12.5";
     public const string Plus = "M3.5,8 H12.5 M8,3.5 V12.5";
+    public const string Select = "M4,2 V13 L6.8,10.4 L8.9,14.6 L10.8,13.7 L8.7,9.6 L12.5,9.6 Z";
+    public const string Cutout = "M2,2 H4 M6,2 H8.5 M2,4 V6 M2,8 V10 M10.5,2 V3.5 M3.5,10.5 H2 M6,6 H14 V14 H6 Z";
+    public const string CustomColor = "M8,1.8 A6.2,6.2 0 1 1 7.99,1.8 M8,5 V11 M5,8 H11";
     public const string Close = "M4,4 L12,12 M12,4 L4,12";
 }

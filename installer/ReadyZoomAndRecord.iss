@@ -1,7 +1,10 @@
 ; Ready Zoom and Record's installer (Inno Setup 6). Made by release.ps1, which passes the version and the program:
 ;   ISCC /DAppVersion=1.0.0 /DSourceExe=<folder>\ReadyZoomAndRecord.exe /O<folder> /F<file name> installer\ReadyZoomAndRecord.iss
 ; It installs for the current Windows account only (no administrator needed), in %LOCALAPPDATA%\Programs\Ready Zoom and Record,
-; with a Start menu shortcut (and a desktop one if wanted). Settings stay in %APPDATA%\Ready Zoom and Record and pictures and
+; with a Start menu shortcut. It is a silent installer: it asks nothing and shows only its progress, then starts the app
+; (an update over an installed copy starts it in the tray, the way it was running). The usual Inno Setup options still
+; work: /DIR="folder", /TASKS="desktopicon" for a desktop shortcut, /SILENT (progress only, the app not started) and
+; /VERYSILENT (nothing shown). Settings stay in %APPDATA%\Ready Zoom and Record and pictures and
 ; recordings in Pictures / Videos, so uninstalling leaves them. "Start with Windows" and the graphics card choice are the app's
 ; own settings; uninstalling removes them if they belong to this copy.
 ; /DTestBuild makes a copy for testing the installer itself: another name and ID, its startup entry in a test key, and no
@@ -48,8 +51,12 @@ VersionInfoDescription={#AppName} Setup
 ; For this Windows account only: {autopf} is %LOCALAPPDATA%\Programs, and there's no administrator prompt.
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\{#AppName}
+; No questions: only the progress is shown (the tasks page is skipped in ShouldSkipPage below).
+DisableWelcomePage=yes
+DisableDirPage=yes
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
+DisableFinishedPage=yes
 ; Windows 10 version 2004 or later, 64-bit (live zoom's magnifier and recording need it).
 MinVersion=10.0.19041
 ArchitecturesAllowed=x64compatible
@@ -65,6 +72,7 @@ CloseApplications=no
 RestartApplications=no
 
 [Tasks]
+; Not asked: off on a first install, as before on an update; /TASKS="desktopicon" turns it on.
 Name: "desktopicon"; Description: "Put a shortcut on the desktop"; Flags: unchecked
 
 [Files]
@@ -75,13 +83,64 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"; Comment: "Scree
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#ExeName}"; Description: "Start {#AppName} now"; Flags: nowait postinstall skipifsilent
+; Started when the installer is run normally (double-clicked); not with /SILENT or /VERYSILENT.
+Filename: "{app}\{#ExeName}"; Parameters: "{code:StartArgs}"; Flags: nowait skipifsilent
 
 [UninstallDelete]
 ; What Check for updates leaves after swapping in a new version (it goes the next time the app starts).
 Type: files; Name: "{app}\{#ExeName}.old"
 
 [Code]
+var
+  Updating: Boolean;   // installing over a copy that is already there
+
+// No questions: the desktop shortcut keeps its earlier choice (none on a first install).
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := PageID = wpSelectTasks;
+end;
+
+// Inno Setup shows the Ready page when every other page is skipped. Setup goes straight on to installing instead, as
+// soon as its window is up (a click on Install before then wouldn't count).
+function SetTimer(hWnd, nIDEvent, uElapse, lpTimerFunc: Longword): Longword;
+external 'SetTimer@user32.dll stdcall';
+function KillTimer(hWnd, nIDEvent: Longword): Bool;
+external 'KillTimer@user32.dll stdcall';
+
+var
+  StartTimer: Longword;
+
+procedure StartInstalling(Arg1, Arg2, Arg3, Arg4: Longword);
+begin
+  KillTimer(0, StartTimer);
+  StartTimer := 0;
+  if (WizardForm <> nil) and (WizardForm.CurPageID = wpReady) then
+    WizardForm.NextButton.OnClick(WizardForm.NextButton);
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID <> wpReady then exit;
+  // For the moment it is up, it looks like the progress page that follows.
+  WizardForm.PageNameLabel.Caption := SetupMessage(msgWizardInstalling);
+  WizardForm.PageDescriptionLabel.Caption := FmtMessage(SetupMessage(msgInstallingLabel), ['{#AppName}']);
+  WizardForm.ReadyLabel.Visible := False;
+  WizardForm.ReadyMemo.Visible := False;
+  if StartTimer = 0 then
+    StartTimer := SetTimer(0, 0, 50, CreateCallback(@StartInstalling));
+end;
+
+procedure DeinitializeSetup;
+begin
+  if StartTimer <> 0 then KillTimer(0, StartTimer);
+end;
+
+// A first install opens the app (its settings and a tip about the tray icon); an update starts it in the tray.
+function StartArgs(Param: String): String;
+begin
+  if Updating then Result := '--tray' else Result := '';
+end;
+
 // Asks a running Ready Zoom and Record to exit (it saves its settings first; one that is recording asks before it
 // stops), and waits up to 15 seconds for it to go. True once none is running.
 function CloseRunningCopy(Exe: String): Boolean;
@@ -110,6 +169,7 @@ var
   Exe: String;
 begin
   Result := '';
+  Updating := FileExists(ExpandConstant('{app}\{#ExeName}'));
   if not CheckForMutexes('{#Mutex}') then exit;
   Exe := ExpandConstant('{app}\{#ExeName}');
   if not FileExists(Exe) then
@@ -118,7 +178,7 @@ begin
     Exe := ExpandConstant('{tmp}\{#ExeName}');
   end;
   if not CloseRunningCopy(Exe) then
-    Result := 'Ready Zoom and Record is still running. Right-click its icon in the notification area, choose Exit, then click Back and Next to try again.';
+    Result := 'Ready Zoom and Record is still running. Right-click its icon in the notification area, choose Exit, then run this installer again.';
 end;
 
 function InitializeUninstall(): Boolean;

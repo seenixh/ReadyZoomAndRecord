@@ -310,7 +310,13 @@ internal sealed class RecordingWindow : Window
         tick.Start();
         PreviewKeyDown += OnKey;
         Closing += OnClosing;
-        Closed += (_, _) => { tick.Stop(); player.Close(); TryDelete(); };
+        Closed += (_, _) =>
+        {
+            tick.Stop();
+            player.Close();
+            // Kept when quitting the app and the copy to the video folder failed: then it's the only one.
+            if (saved || !app.Exiting) TempRecordings.Remove(file, EditedPath);
+        };
     }
 
     bool Trimmed => duration > TimeSpan.Zero && (trim.Start > 0.05 || trim.End < duration.TotalSeconds - 0.05);
@@ -557,26 +563,6 @@ internal sealed class RecordingWindow : Window
         }
     }
 
-    /// <summary>Removes the temporary video. The player lets go of the file a moment after closing, so keep trying briefly.</summary>
-    void TryDelete()
-    {
-        string edited = EditedPath;
-        _ = Task.Run(async () =>
-        {
-            for (int i = 0; i < 20; i++)
-            {
-                bool left = false;
-                foreach (var f in new[] { file, edited })
-                {
-                    try { if (File.Exists(f)) File.Delete(f); }
-                    catch { left = true; }
-                }
-                if (!left) return;
-                await Task.Delay(500);
-            }
-            Log.Write($"Could not remove the temporary recording {file}.");
-        });
-    }
 }
 
 /// <summary>Cuts a video down to [start, end] with Windows' (hardware) transcoder.</summary>

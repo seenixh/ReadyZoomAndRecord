@@ -12,10 +12,45 @@ internal enum ColorFilter { None, Inverted, Grayscale }
 internal enum WheelModifier { CtrlAlt, CtrlShift, Ctrl, Off }
 internal enum Renderer { Gpu, Cpu }
 internal enum GpuChoice { Auto, PowerSaving, HighPerformance }
-internal enum DrawTool { Pen, Highlighter, Line, Arrow, Rectangle, Ellipse, Text, Pixelate, Eraser }
+internal enum DrawTool { Pen, Highlighter, Line, Arrow, Rectangle, Ellipse, Text, Pixelate, Eraser, Select, Cutout }
 internal enum ImageFormat { Png, Jpeg, Bmp, Tiff, Gif }
 internal enum AfterCapture { ShowMenu, Save, Copy, SaveAndCopy }
 internal enum RecordQuality { Standard, High, Maximum }
+
+/// <summary>The drawing tools' options (still zoom, draw on screen and the capture editor share them).</summary>
+internal sealed class DrawOptions
+{
+    public string PenFill { get; set; } = "";           // "#AARRGGBB"; empty = no fill
+    public string ShapeFill { get; set; } = "";         // rectangles and ellipses
+    public double HighlightOpacity { get; set; } = 0.5;
+    public string Font { get; set; } = "Segoe UI";
+    public double TextSize { get; set; } = 22;          // on-screen pixels when typed
+    public bool Bold { get; set; } = true;
+    public bool Italic { get; set; }
+    public bool Underline { get; set; }
+    public bool Bullets { get; set; }
+    public bool Numbers { get; set; }                   // numbered lines (not together with bullets)
+    public bool TextShadow { get; set; } = true;
+    public string TextBackground { get; set; } = "";
+    public int PixelLevel { get; set; } = 1;            // 0 light … 3 very heavy
+    public bool CutFreehand { get; set; }
+    public bool CutBorder { get; set; } = true;
+    public bool CutShadow { get; set; } = true;
+    public List<string> CustomColors { get; set; } = new();
+
+    public void Normalize()
+    {
+        PenFill ??= ""; ShapeFill ??= ""; TextBackground ??= "";
+        if (string.IsNullOrWhiteSpace(Font)) Font = "Segoe UI";
+        HighlightOpacity = double.IsNaN(HighlightOpacity) ? 0.5 : Math.Clamp(HighlightOpacity, 0.05, 1);
+        TextSize = double.IsNaN(TextSize) ? 22 : Math.Clamp(TextSize, 6, 200);
+        PixelLevel = Math.Clamp(PixelLevel, 0, 3);
+        if (Bullets) Numbers = false;
+        CustomColors ??= new();
+        CustomColors.RemoveAll(string.IsNullOrWhiteSpace);
+        if (CustomColors.Count > 12) CustomColors.RemoveRange(0, CustomColors.Count - 12);
+    }
+}
 
 /// <summary>An app the user added to the "Open in" list.</summary>
 internal sealed class EditorApp
@@ -44,6 +79,7 @@ internal sealed class AppSettings
     public DrawTool PenTool { get; set; } = DrawTool.Pen;
     public string PenColor { get; set; } = "#FFE53935";
     public double PenSize { get; set; } = 5;
+    public DrawOptions Draw { get; set; } = new();
 
     // ---- Live zoom (mode 2) ----
     public double LiveStartZoom { get; set; } = 2.0;
@@ -141,6 +177,7 @@ internal sealed class AppSettings
 
     // ---- Updates ----
     public bool CheckForUpdates { get; set; } = true;
+    public bool InstallUpdatesAutomatically { get; set; } = true;   // with nothing shown, at a quiet moment
     public DateTime? LastUpdateCheck { get; set; }
     public string SkipVersion { get; set; } = "";
 
@@ -212,6 +249,8 @@ internal sealed class AppSettings
         CustomEditors ??= new();
         HiddenEditors ??= new();
         PenColor ??= "#FFE53935";
+        Draw ??= new();
+        Draw.Normalize();
         HotkeyStill ??= ""; HotkeyLive ??= ""; HotkeyLens ??= ""; HotkeyZoomIn ??= ""; HotkeyZoomOut ??= "";
         HotkeyRegion ??= ""; HotkeyFullScreen ??= ""; HotkeyWindow ??= ""; HotkeyScroll ??= ""; HotkeyRecord ??= "";
         HotkeyDraw ??= ""; HotkeyCaptureMenu ??= ""; HotkeyLastRegion ??= ""; HotkeyWindowList ??= ""; HotkeyWebPage ??= "";

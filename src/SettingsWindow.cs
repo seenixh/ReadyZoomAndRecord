@@ -714,6 +714,8 @@ internal sealed class SettingsWindow : Window
             if (u == null || u.Version <= Updates.Current) { updateCard.Visibility = Visibility.Collapsed; return; }
             title.Text = $"Version {u.VersionText} is available";
             notes.Text = PlainNotes(u.Notes);
+            how.Text = "Downloads the new " + Updates.ExeName + " from GitHub, checks it, swaps it in and restarts. Your settings stay as they are." +
+                       (app.UpdateWaiting ? " It's downloaded already, and goes in by itself the next time the PC is left alone for a few minutes." : "");
             skip.Visibility = u.VersionText == S.SkipVersion ? Visibility.Collapsed : Visibility.Visible;
             updateCard.Visibility = Visibility.Visible;
         }
@@ -777,8 +779,12 @@ internal sealed class SettingsWindow : Window
         };
 
         p.Children.Add(Card(
-            Toggle("Check for updates automatically", "About once a day, in the background. A message in the tray says when there's a new version; nothing is downloaded until you choose to.",
+            Toggle("Check for updates automatically", "About once a day, in the background.",
                 () => S.CheckForUpdates, v => S.CheckForUpdates = v),
+            Toggle("Install updates by themselves", "A new version is downloaded, checked and put in with nothing shown, when the PC has been left alone " +
+                   "for a few minutes and nothing of Ready Zoom and Record is open or recording; it carries on in the tray. Off: a message in the tray " +
+                   "says when there's a new version, and nothing is downloaded until you choose to. A skipped version is never installed.",
+                () => S.InstallUpdatesAutomatically, v => S.InstallUpdatesAutomatically = v),
             Row("What a check sends", "Only a request to GitHub for the newest release, like opening the releases page in a browser. Nothing about you or this PC.", null)));
 
         p.Children.Add(Heading("Source code"));
