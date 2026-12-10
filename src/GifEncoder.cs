@@ -199,18 +199,7 @@ internal sealed class GifEncoder : IDisposable
         err[i] += r * f; err[i + 1] += g * f; err[i + 2] += b * f;
     }
 
-    static int Nearest(uint[] palette, int r, int g, int b, bool partial)
-    {
-        int best = 0, bestD = int.MaxValue;
-        for (int k = 0; k < palette.Length; k++)
-        {
-            uint p = palette[k];
-            int dr = r - (int)(p >> 16 & 255), dg = g - (int)(p >> 8 & 255), db = b - (int)(p & 255);
-            int d = dr * dr * 3 + dg * dg * 4 + db * db * 2;      // a little nearer to how eyes weigh colours
-            if (d < bestD) { bestD = d; best = k; }
-        }
-        return best + (partial ? 1 : 0);
-    }
+    static int Nearest(uint[] palette, int r, int g, int b, bool partial) => Quantizer.Nearest(palette, r, g, b) + (partial ? 1 : 0);
 
     /// <summary>Median cut on a 15-bit colour histogram of the changed area.</summary>
     uint[] MedianCut(uint[] px, int rx, int ry, int rw, int rh, bool partial, int colors)
@@ -223,59 +212,9 @@ internal sealed class GifEncoder : IDisposable
                 int i = y * w + x;
                 uint c = px[i];
                 if (partial && c == prev![i]) continue;
-                int r = (int)(c >> 16) & 255, g = (int)(c >> 8) & 255, b = (int)c & 255;
-                int key = (r >> 3) << 10 | (g >> 3) << 5 | (b >> 3);
-                count[key]++;
-                sum[key * 3] += r; sum[key * 3 + 1] += g; sum[key * 3 + 2] += b;
+                Quantizer.Count(c, count, sum);
             }
-        var boxes = new List<List<int>> { Enumerable.Range(0, 32768).Where(k => count[k] > 0).ToList() };
-        while (boxes.Count < colors)
-        {
-            int pick = -1;
-            long bestScore = 0;
-            int bestAxis = 0;
-            for (int bi = 0; bi < boxes.Count; bi++)
-            {
-                var box = boxes[bi];
-                if (box.Count < 2) continue;
-                int axis = 0, range = 0;
-                for (int a = 0; a < 3; a++)
-                {
-                    int shift = 10 - a * 5, lo = 31, hi = 0;
-                    foreach (int k in box) { int v = k >> shift & 31; if (v < lo) lo = v; if (v > hi) hi = v; }
-                    if (hi - lo > range) { range = hi - lo; axis = a; }
-                }
-                long n = 0;
-                foreach (int k in box) n += count[k];
-                long score = n * (range + 1);
-                if (range > 0 && score > bestScore) { bestScore = score; pick = bi; bestAxis = axis; }
-            }
-            if (pick < 0) break;
-            var target = boxes[pick];
-            int sh = 10 - bestAxis * 5;
-            target.Sort((p, q) => (p >> sh & 31).CompareTo(q >> sh & 31));
-            long total = 0;
-            foreach (int k in target) total += count[k];
-            long acc = 0;
-            int cut = 1;
-            for (int j = 0; j < target.Count - 1; j++)
-            {
-                acc += count[target[j]];
-                if (acc * 2 >= total) { cut = j + 1; break; }
-                cut = j + 1;
-            }
-            boxes[pick] = target.GetRange(0, cut);
-            boxes.Add(target.GetRange(cut, target.Count - cut));
-        }
-        var pal = new uint[boxes.Count];
-        for (int bi = 0; bi < boxes.Count; bi++)
-        {
-            long n = 0, r = 0, g = 0, b = 0;
-            foreach (int k in boxes[bi]) { n += count[k]; r += sum[k * 3]; g += sum[k * 3 + 1]; b += sum[k * 3 + 2]; }
-            if (n == 0) n = 1;
-            pal[bi] = (uint)((r / n) << 16 | (g / n) << 8 | (b / n));
-        }
-        return pal;
+        return Quantizer.MedianCut(count, sum, colors);
     }
 
     // ------------------------------------------------------------------ LZW
@@ -326,5 +265,83 @@ internal sealed class GifEncoder : IDisposable
         if (bitCount > 0) Byte((byte)bitBuf);
         if (blockLen > 0) { output.WriteByte((byte)blockLen); output.Write(block, 0, blockLen); }
         output.WriteByte(0);
+    }
+}
+
+/// <summary>Picks up to 256 colours for a picture (median cut) and finds the nearest one. Pixels are 0x00RRGGBB.</summary>
+internal static class Quantizer
+{
+    /// <summary>Adds a pixel to a 15-bit colour histogram (count[32768], sum[32768 × 3]).</summary>
+    public static void Count(uint c, int[] count, long[] sum)
+    {
+        int r = (int)(c >> 16) & 255, g = (int)(c >> 8) & 255, b = (int)c & 255;
+        int key = (r >> 3) << 10 | (g >> 3) << 5 | (b >> 3);
+        count[key]++;
+        sum[key * 3] += r; sum[key * 3 + 1] += g; sum[key * 3 + 2] += b;
+    }
+
+    public static int Nearest(uint[] palette, int r, int g, int b)
+    {
+        int best = 0, bestD = int.MaxValue;
+        for (int k = 0; k < palette.Length; k++)
+        {
+            uint p = palette[k];
+            int dr = r - (int)(p >> 16 & 255), dg = g - (int)(p >> 8 & 255), db = b - (int)(p & 255);
+            int d = dr * dr * 3 + dg * dg * 4 + db * db * 2;      // a little nearer to how eyes weigh colours
+            if (d < bestD) { bestD = d; best = k; }
+        }
+        return best;
+    }
+
+    public static uint[] MedianCut(int[] count, long[] sum, int colors)
+    {
+        var boxes = new List<List<int>> { Enumerable.Range(0, 32768).Where(k => count[k] > 0).ToList() };
+        while (boxes.Count < colors)
+        {
+            int pick = -1;
+            long bestScore = 0;
+            int bestAxis = 0;
+            for (int bi = 0; bi < boxes.Count; bi++)
+            {
+                var box = boxes[bi];
+                if (box.Count < 2) continue;
+                int axis = 0, range = 0;
+                for (int a = 0; a < 3; a++)
+                {
+                    int shift = 10 - a * 5, lo = 31, hi = 0;
+                    foreach (int k in box) { int v = k >> shift & 31; if (v < lo) lo = v; if (v > hi) hi = v; }
+                    if (hi - lo > range) { range = hi - lo; axis = a; }
+                }
+                long n = 0;
+                foreach (int k in box) n += count[k];
+                long score = n * (range + 1);
+                if (range > 0 && score > bestScore) { bestScore = score; pick = bi; bestAxis = axis; }
+            }
+            if (pick < 0) break;
+            var target = boxes[pick];
+            int sh = 10 - bestAxis * 5;
+            target.Sort((p, q) => (p >> sh & 31).CompareTo(q >> sh & 31));
+            long total = 0;
+            foreach (int k in target) total += count[k];
+            long acc = 0;
+            int cut = 1;
+            for (int j = 0; j < target.Count - 1; j++)
+            {
+                acc += count[target[j]];
+                if (acc * 2 >= total) { cut = j + 1; break; }
+                cut = j + 1;
+            }
+            boxes[pick] = target.GetRange(0, cut);
+            boxes.Add(target.GetRange(cut, target.Count - cut));
+        }
+        var pal = new uint[boxes.Count];
+        for (int bi = 0; bi < boxes.Count; bi++)
+        {
+            long n = 0, r = 0, g = 0, b = 0;
+            foreach (int k in boxes[bi]) { n += count[k]; r += sum[k * 3]; g += sum[k * 3 + 1]; b += sum[k * 3 + 2]; }
+            if (n == 0) n = 1;
+            pal[bi] = (uint)((r / n) << 16 | (g / n) << 8 | (b / n));
+        }
+        return pal;
     }
 }

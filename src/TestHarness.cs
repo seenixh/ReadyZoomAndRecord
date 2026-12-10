@@ -30,6 +30,9 @@ internal static class TestHarness
                 "--test-webm" => Webm(args),
                 "--test-editors" => Editors(args),
                 "--test-update" => Update(args),
+                "--test-fitimage" => FitImage(args),
+                "--test-fitmp4" => FitMp4(args),
+                "--test-fitgif" => FitGif(args),
                 _ => 2,
             };
         }
@@ -175,6 +178,68 @@ internal static class TestHarness
         var res = WebmExport.RunAsync(ff, args[1], args[2], TimeSpan.FromSeconds(D(args[10])), TimeSpan.FromSeconds(D(args[11])), info, o, v => last = v, null, default).GetAwaiter().GetResult();
         Write(args[2], $"ok {res.Bytes / 1024} KB, {res.Width}x{res.Height} {res.Fps}fps {res.VideoKbps}k, {res.Attempts} tries, {sw.Elapsed.TotalSeconds:0.0}s, progress {last:0.00}");
         return 0;
+    }
+
+    // --test-fitimage in.png out.(png|jpg|bmp|tif|gif) limitKB [jpegQuality]
+    static int FitImage(string[] args)
+    {
+        var bmp = new System.Windows.Media.Imaging.BitmapImage();
+        bmp.BeginInit();
+        bmp.UriSource = new Uri(Path.GetFullPath(args[1]));
+        bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+        bmp.EndInit();
+        bmp.Freeze();
+        var fmt = Path.GetExtension(args[2]).ToLowerInvariant() switch
+        {
+            ".jpg" => ImageFormat.Jpeg, ".bmp" => ImageFormat.Bmp, ".tif" => ImageFormat.Tiff, ".gif" => ImageFormat.Gif, _ => ImageFormat.Png,
+        };
+        int q = args.Length > 4 ? int.Parse(args[4]) : 92;
+        long limit = (long)(D(args[3]) * 1024);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        long plain = Output.Encode(bmp, fmt, q).Length;
+        var r = ImageFit.Run(bmp, fmt, q, limit);
+        File.WriteAllBytes(args[2], r.Bytes);
+        Write(args[2], $"{(r.Fits ? "ok" : "over")} {fmt} plain {plain / 1024} KB -> {r.Bytes.Length / 1024} KB (limit {limit / 1024} KB): " +
+                       $"{r.Width}x{r.Height} of {r.SourceWidth}x{r.SourceHeight} '{r.Quality}' changed={r.Changed}, {sw.Elapsed.TotalSeconds:0.00}s");
+        return r.Fits ? 0 : 1;
+    }
+
+    // --test-fitmp4 in.mp4 out.mp4 limitMB start end fps
+    static int FitMp4(string[] args)
+    {
+        VideoInfo info;
+        using (var r = new MfReader(args[1])) info = new VideoInfo(r.Width, r.Height, args.Length > 6 ? int.Parse(args[6]) : 60, true, r.Duration);
+        long limit = (long)(D(args[3]) * 1024 * 1024);
+        var start = TimeSpan.FromSeconds(D(args[4]));
+        var end = D(args[5]) > 0 ? TimeSpan.FromSeconds(D(args[5])) : info.Duration;
+        var plan = Mp4Fit.MakePlan(info, (end - start).TotalSeconds, limit);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        double last = 0;
+        var lines = new System.Collections.Generic.List<string>();
+        var res = Mp4Fit.RunAsync(args[1], args[2], start, end, info, limit, v => last = v, m => lines.Add(m), default).GetAwaiter().GetResult();
+        string got;
+        using (var r = new MfReader(args[2]))
+        {
+            int frames = 0;
+            while (r.Next(out _)) frames++;
+            got = $"file {r.Width}x{r.Height} {r.Duration.TotalSeconds:0.00}s {frames} frames";
+        }
+        Write(args[2], $"{(res.Fits ? "ok" : "over")} {res.Bytes / 1024} KB of {limit / 1024} KB: plan {plan.Width}x{plan.Height} {plan.Fps}fps {plan.VideoKbps}k+{plan.AudioKbps}k; " +
+                       $"result {res.Width}x{res.Height} {res.Fps}fps {res.VideoKbps}k in {res.Attempts} tries, {sw.Elapsed.TotalSeconds:0.0}s, progress {last:0.00}; {got}" +
+                       Environment.NewLine + string.Join(Environment.NewLine, lines));
+        return res.Fits ? 0 : 1;
+    }
+
+    // --test-fitgif in.mp4 out.gif limitMB fps width start end
+    static int FitGif(string[] args)
+    {
+        var o = new GifOptions { Fps = int.Parse(args[4]), Width = int.Parse(args[5]), TargetMB = D(args[3]) };
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var lines = new System.Collections.Generic.List<string>();
+        var r = GifExport.RunToFitAsync(args[1], args[2], TimeSpan.FromSeconds(D(args[6])), TimeSpan.FromSeconds(D(args[7])), o, null, m => lines.Add(m), default).GetAwaiter().GetResult();
+        Write(args[2], $"{(r.Fits ? "ok" : "over")} {r.Bytes / 1024} KB: {r.Width}x{r.Height} {r.Fps}fps {r.Colors} colours, {r.Frames} frames, {r.Attempts} tries, {sw.Elapsed.TotalSeconds:0.0}s" +
+                       Environment.NewLine + string.Join(Environment.NewLine, lines));
+        return r.Fits ? 0 : 1;
     }
 
     // --test-update fakeVersion out target.exe [apiUrl]

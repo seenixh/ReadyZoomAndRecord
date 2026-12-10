@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -183,9 +184,12 @@ internal sealed class RecordingWindow : Window
     readonly ProgressBar progress = new() { Height = 4, Visibility = Visibility.Collapsed, Margin = new Thickness(0, 6, 0, 0) };
     readonly DispatcherTimer tick = new() { Interval = TimeSpan.FromMilliseconds(40) };
     readonly StackPanel buttons = new() { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+    readonly TextBlock sizeNote = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
+    readonly SizeLimitBox limitBox;
     TimeSpan duration;
     bool playing, saved, busy, exported;
     readonly VideoInfo video;
+    readonly long fileBytes;
 
     public RecordingWindow(App app, string file, string info, string? title, VideoInfo video)
     {
@@ -222,6 +226,23 @@ internal sealed class RecordingWindow : Window
         controls.Children.Add(trimHelp);
         bottom.Children.Add(trim);
         bottom.Children.Add(controls);
+
+        // Keep the saved file under a size (Settings › Recording has the same choice).
+        fileBytes = new FileInfo(file).Length;
+        var limitRow = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
+        var limitLabel = new TextBlock { Text = "Keep the file under", FontSize = 13, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+        limitBox = new SizeLimitBox(SizeLimitBox.VideoPresetsMB, app.Settings.VideoMaxMB, true, 0.5, 130)
+        {
+            ToolTip = "Save, Save as and Copy file re-encode the video when it would be bigger: lower bit rate and frame rate first, a smaller picture only if that isn't enough",
+        };
+        limitBox.Changed += v => { app.Settings.VideoMaxMB = v; app.Changed(); UpdateSizeNote(); };
+        DockPanel.SetDock(limitLabel, Dock.Left);
+        DockPanel.SetDock(limitBox, Dock.Left);
+        limitRow.Children.Add(limitLabel);
+        limitRow.Children.Add(limitBox);
+        sizeNote.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+        limitRow.Children.Add(sizeNote);
+        bottom.Children.Add(limitRow);
         bottom.Children.Add(progress);
 
         var foot = new DockPanel { Margin = new Thickness(0, 12, 0, 0) };
@@ -274,12 +295,13 @@ internal sealed class RecordingWindow : Window
             player.Pause();
             player.Position = TimeSpan.Zero;
             UpdateTime();
+            UpdateSizeNote();
         };
         player.MediaEnded += (_, _) => { SetPlaying(false); player.Position = TimeSpan.FromSeconds(trim.Start); };
         player.MediaFailed += (_, e) => status.Text = "This PC can't preview the video here: " + e.ErrorException?.Message + " (saving still works).";
         player.Play();                     // loads the first frame
         trim.Seek += t => { player.Position = TimeSpan.FromSeconds(t); UpdateTime(); };
-        trim.RangeChanged += UpdateTime;
+        trim.RangeChanged += () => { UpdateTime(); UpdateSizeNote(); };
         tick.Tick += (_, _) =>
         {
             if (playing && player.Position.TotalSeconds >= trim.End) { SetPlaying(false); player.Position = TimeSpan.FromSeconds(trim.End); }
@@ -292,6 +314,39 @@ internal sealed class RecordingWindow : Window
     }
 
     bool Trimmed => duration > TimeSpan.Zero && (trim.Start > 0.05 || trim.End < duration.TotalSeconds - 0.05);
+
+    /// <summary>The size limit for saved recordings in bytes (0: none).</summary>
+    long Limit => app.Settings.VideoMaxMB > 0 ? (long)(app.Settings.VideoMaxMB * 1048576) : 0;
+
+    /// <summary>The recording's details, with its length (from the player, or the file when the player doesn't know yet).</summary>
+    VideoInfo Info()
+    {
+        var length = duration > TimeSpan.Zero ? duration : video.Duration;
+        if (length <= TimeSpan.Zero)
+        {
+            try { using var r = new MfReader(file); length = r.Duration; } catch (Exception ex) { Log.Error("recording length", ex); }
+        }
+        return video with { Duration = length };
+    }
+
+    double KeptSeconds(VideoInfo info) => Trimmed ? trim.End - trim.Start : info.Duration.TotalSeconds;
+
+    /// <summary>About how big the kept part is now (the recording's size in proportion to the part kept).</summary>
+    long EstimatedBytes(VideoInfo info) =>
+        info.Duration.TotalSeconds <= 0 ? fileBytes : (long)(fileBytes * Math.Min(1, KeptSeconds(info) / info.Duration.TotalSeconds));
+
+    void UpdateSizeNote()
+    {
+        if (duration <= TimeSpan.Zero) { sizeNote.Text = ""; return; }
+        var info = Info();
+        long est = EstimatedBytes(info), limit = Limit;
+        string part = Trimmed ? "The kept part is" : "It is";
+        if (limit <= 0) { sizeNote.Text = $"{part} about {SizeText.Bytes(est)}."; return; }
+        if (est <= limit * 0.95) { sizeNote.Text = $"{part} about {SizeText.Bytes(est)}: already under {SizeText.Bytes(limit)}."; return; }
+        var plan = Mp4Fit.MakePlan(info, KeptSeconds(info), limit);
+        sizeNote.Text = $"{part} about {SizeText.Bytes(est)}. Saving re-encodes it to fit: {plan.Width} × {plan.Height}, {plan.Fps} fps" +
+                        (plan.Width != info.Width ? " (smaller picture: the limit is tight for this length)." : ".");
+    }
 
     static string Fmt(double s) => TimeSpan.FromSeconds(Math.Max(0, s)).ToString(s >= 3600 ? @"h\:mm\:ss\.f" : @"m\:ss\.f");
 
@@ -345,31 +400,61 @@ internal sealed class RecordingWindow : Window
         catch (Exception ex) { Log.Error("recording action", ex); status.Text = "That didn't work: " + ex.Message; }
     }
 
-    /// <summary>Writes the (trimmed) video to <paramref name="dest"/>.</summary>
-    async Task ProduceAsync(string dest)
+    /// <summary>
+    /// Writes the (trimmed) video to <paramref name="dest"/>, re-encoded to fit the size limit when it would be over it.
+    /// Returns a line for the "Saved" message when the limit changed anything.
+    /// </summary>
+    async Task<string?> ProduceAsync(string dest)
     {
         busy = true;
         SetPlaying(false);
         buttons.IsEnabled = false;
+        limitBox.IsEnabled = false;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-            if (!Trimmed) { File.Copy(file, dest, true); return; }
-            status.Text = "Trimming…";
-            progress.Visibility = Visibility.Visible;
-            progress.Value = 0;
-            var src = await StorageFile.GetFileFromPathAsync(file);
-            var folder = await StorageFolder.GetFolderFromPathAsync(Path.GetDirectoryName(dest)!);
-            var dst = await folder.CreateFileAsync(Path.GetFileName(dest), CreationCollisionOption.ReplaceExisting);
-            await VideoTrim.RunAsync(src, dst, TimeSpan.FromSeconds(trim.Start), TimeSpan.FromSeconds(trim.End),
-                pct => Dispatcher.BeginInvoke(() => progress.Value = pct));
+            var info = Info();
+            long limit = Limit;
+            // Clearly too big: one re-encode straight from the recording (it trims as well).
+            if (limit > 0 && EstimatedBytes(info) > limit * 0.95) return await FitAsync(dest, limit, info);
+            if (!Trimmed) File.Copy(file, dest, true);
+            else
+            {
+                status.Text = "Trimming…";
+                progress.Visibility = Visibility.Visible;
+                progress.Value = 0;
+                var src = await StorageFile.GetFileFromPathAsync(file);
+                var folder = await StorageFolder.GetFolderFromPathAsync(Path.GetDirectoryName(dest)!);
+                var dst = await folder.CreateFileAsync(Path.GetFileName(dest), CreationCollisionOption.ReplaceExisting);
+                await VideoTrim.RunAsync(src, dst, TimeSpan.FromSeconds(trim.Start), TimeSpan.FromSeconds(trim.End),
+                    pct => Dispatcher.BeginInvoke(() => progress.Value = pct));
+            }
+            // The estimate was close and the result came out over: fit it after all.
+            if (limit > 0 && new FileInfo(dest).Length > limit) return await FitAsync(dest, limit, info);
+            return null;
         }
         finally
         {
             busy = false;
             buttons.IsEnabled = true;
+            limitBox.IsEnabled = true;
             progress.Visibility = Visibility.Collapsed;
         }
+    }
+
+    async Task<string> FitAsync(string dest, long limit, VideoInfo info)
+    {
+        progress.Visibility = Visibility.Visible;
+        progress.Value = 0;
+        var start = Trimmed ? TimeSpan.FromSeconds(trim.Start) : TimeSpan.Zero;
+        var end = Trimmed ? TimeSpan.FromSeconds(trim.End) : info.Duration;
+        var r = await Mp4Fit.RunAsync(file, dest, start, end, info, limit,
+            p => Dispatcher.BeginInvoke(() => progress.Value = p * 100),
+            m => Dispatcher.BeginInvoke(() => status.Text = m), CancellationToken.None);
+        if (!r.Fits)
+            MessageBox.Show(this, $"Saved, but it came out at {SizeText.Bytes(r.Bytes)}: this part doesn't fit in {SizeText.Bytes(limit)} at a watchable quality. " +
+                                  "Try a shorter part or a bigger limit.", "Ready Zoom and Record", MessageBoxButton.OK, MessageBoxImage.Information);
+        return (r.Fits ? $"Under {SizeText.Bytes(limit)}: " : $"Couldn't get under {SizeText.Bytes(limit)}: ") + r.Describe(info);
     }
 
     string DefaultName() => Output.MakeName(app.Settings.FileNamePattern, "Recording", title, ".mp4");
@@ -378,9 +463,9 @@ internal sealed class RecordingWindow : Window
     {
         string folder = app.Settings.VideoFolder;
         path ??= Unique(Path.Combine(folder, DefaultName()));
-        await ProduceAsync(path);
+        string? note = await ProduceAsync(path);
         saved = true;
-        app.NotifySaved(path);
+        app.NotifySaved(path, note);
         Close();
     }
 
@@ -389,24 +474,28 @@ internal sealed class RecordingWindow : Window
         Directory.CreateDirectory(app.Settings.VideoFolder);
         var dlg = new Microsoft.Win32.SaveFileDialog
         {
-            Title = "Save recording", InitialDirectory = app.Settings.VideoFolder, FileName = DefaultName(),
+            Title = Limit > 0 ? $"Save recording (kept under {SizeText.Bytes(Limit)})" : "Save recording", InitialDirectory = app.Settings.VideoFolder, FileName = DefaultName(),
             Filter = "MP4 video|*.mp4", DefaultExt = ".mp4", AddExtension = true,
         };
         if (dlg.ShowDialog(this) != true) return;
         await SaveAsync(dlg.FileName);
     }
 
+    /// <summary>Where the trimmed or made-smaller copy for the clipboard goes (beside the temporary recording).</summary>
+    string EditedPath => Path.Combine(Path.GetDirectoryName(file)!, Path.GetFileNameWithoutExtension(file) + " (edited).mp4");
+
     async Task CopyFileAsync()
     {
         string path = file;
-        if (Trimmed)
+        string? note = null;
+        if (Trimmed || (Limit > 0 && fileBytes > Limit))
         {
-            path = Path.Combine(Path.GetDirectoryName(file)!, Path.GetFileNameWithoutExtension(file) + " (trimmed).mp4");
-            await ProduceAsync(path);
+            path = EditedPath;
+            note = await ProduceAsync(path);
         }
         var list = new System.Collections.Specialized.StringCollection { path };
         Clipboard.SetFileDropList(list);
-        status.Text = "Copied the video file. Paste it into a folder, chat or email.";
+        status.Text = "Copied the video file" + (note != null ? $" ({note})" : "") + ". Paste it into a folder, chat or email.";
     }
 
     static string Unique(string path)
@@ -421,14 +510,9 @@ internal sealed class RecordingWindow : Window
     {
         SetPlaying(false);
         var start = TimeSpan.FromSeconds(trim.Start);
-        var length = duration > TimeSpan.Zero ? duration : video.Duration;
-        if (length <= TimeSpan.Zero)
-        {
-            // The player hasn't said how long it is (yet): ask the file.
-            try { using var r = new MfReader(file); length = r.Duration; } catch (Exception ex) { Log.Error("recording length", ex); }
-        }
+        var info = Info();
+        var length = info.Duration;
         var end = duration > TimeSpan.Zero ? TimeSpan.FromSeconds(trim.End) : length;
-        var info = video with { Duration = length };
         if (end <= start) { start = TimeSpan.Zero; end = length; }
         var dlg = new ExportDialog(app, kind, file, info, start, end, title) { Owner = this };
         if (dlg.ShowDialog() == true)
@@ -476,13 +560,13 @@ internal sealed class RecordingWindow : Window
     /// <summary>Removes the temporary video. The player lets go of the file a moment after closing, so keep trying briefly.</summary>
     void TryDelete()
     {
-        string trimmed = Path.Combine(Path.GetDirectoryName(file)!, Path.GetFileNameWithoutExtension(file) + " (trimmed).mp4");
+        string edited = EditedPath;
         _ = Task.Run(async () =>
         {
             for (int i = 0; i < 20; i++)
             {
                 bool left = false;
-                foreach (var f in new[] { file, trimmed })
+                foreach (var f in new[] { file, edited })
                 {
                     try { if (File.Exists(f)) File.Delete(f); }
                     catch { left = true; }

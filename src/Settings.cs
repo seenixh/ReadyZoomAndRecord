@@ -63,6 +63,7 @@ internal sealed class AppSettings
     // ---- Screen capture ----
     public ImageFormat CaptureFormat { get; set; } = ImageFormat.Png;
     public int JpegQuality { get; set; } = 92;
+    public double CaptureMaxKB { get; set; } = 0;    // keep saved pictures under this many KB; 0 = no limit
     public string FileNamePattern { get; set; } = "Ready Zoom and Record {date} {time}";
     public AfterCapture AfterCapture { get; set; } = AfterCapture.ShowMenu;
     public bool CaptureCursor { get; set; } = false;
@@ -83,6 +84,7 @@ internal sealed class AppSettings
     public bool RecordCursor { get; set; } = true;
     public bool RecordCountdown { get; set; } = true;
     public bool RecordShowEditor { get; set; } = true;
+    public double VideoMaxMB { get; set; } = 0;      // keep saved MP4s under this many MB; 0 = no limit
 
     // ---- Export: GIF ----
     public int GifFps { get; set; } = 12;
@@ -91,6 +93,7 @@ internal sealed class AppSettings
     public bool GifDither { get; set; } = false;
     public bool GifLoop { get; set; } = true;
     public double GifSpeed { get; set; } = 1.0;
+    public double GifTargetMB { get; set; } = 0;     // 0 = no limit
 
     // ---- Export: WebM (through ffmpeg) ----
     public int WebmHeight { get; set; } = 0;        // 0 = original
@@ -189,6 +192,9 @@ internal sealed class AppSettings
         if (string.IsNullOrWhiteSpace(VideoFolder)) VideoFolder = DefaultVideoFolder;
         if (string.IsNullOrWhiteSpace(FileNamePattern)) FileNamePattern = "Ready Zoom and Record {date} {time}";
         JpegQuality = (int)Clamp(JpegQuality, 30, 100);
+        CaptureMaxKB = CaptureMaxKB <= 0 ? 0 : Clamp(CaptureMaxKB, 10, 4 * 1024 * 1024);
+        VideoMaxMB = VideoMaxMB <= 0 ? 0 : Clamp(VideoMaxMB, 0.5, 100000);
+        GifTargetMB = GifTargetMB <= 0 ? 0 : Clamp(GifTargetMB, 0.1, 4096);
         CaptureDelay = (int)Clamp(CaptureDelay, 0, 30);
         ScrollMaxHeight = (int)Clamp(ScrollMaxHeight, 2000, 60000);
         RecordFps = RecordFps >= 45 ? 60 : 30;

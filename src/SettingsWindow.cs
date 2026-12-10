@@ -398,6 +398,8 @@ internal sealed class SettingsWindow : Window
                 new[] { (ImageFormat.Png, "PNG"), (ImageFormat.Jpeg, "JPEG"), (ImageFormat.Bmp, "BMP"), (ImageFormat.Tiff, "TIFF"), (ImageFormat.Gif, "GIF") },
                 () => S.CaptureFormat, v => S.CaptureFormat = v, () => { app.Changed(); UpdatePreview(); }),
             SliderRow("JPEG quality", "Only used for JPEG files.", 30, 100, 1, () => S.JpegQuality, v => S.JpegQuality = (int)v, v => $"{v:0}", out _),
+            Row("Keep files under", "Bigger pictures are made to fit at full size first (lower JPEG quality, down to 40, or 256 colours for PNG, TIFF, BMP and GIF), and only made smaller when that isn't enough. Copy and Open in always use the full picture.",
+                PictureLimit()),
             Row("File name", null, pattern, preview),
             Combo("After a capture", "What happens as soon as a picture is taken.",
                 new[] { (AfterCapture.ShowMenu, "Show the save menu"), (AfterCapture.Save, "Save it right away"), (AfterCapture.Copy, "Copy it to the clipboard"), (AfterCapture.SaveAndCopy, "Save and copy") },
@@ -466,6 +468,20 @@ internal sealed class SettingsWindow : Window
         return p;
     }
 
+    SizeLimitBox PictureLimit()
+    {
+        var box = new SizeLimitBox(SizeLimitBox.PicturePresetsKB, S.CaptureMaxKB, false, 10);
+        box.Changed += v => { S.CaptureMaxKB = v; app.Changed(); };
+        return box;
+    }
+
+    SizeLimitBox VideoLimit()
+    {
+        var box = new SizeLimitBox(SizeLimitBox.VideoPresetsMB, S.VideoMaxMB, true, 0.5);
+        box.Changed += v => { S.VideoMaxMB = v; app.Changed(); };
+        return box;
+    }
+
     FrameworkElement BuildRecording()
     {
         var p = Page("Screen recording", $"Records a region ({Key(S.HotkeyRecord)}), a window or the whole screen to MP4 at the screen's full resolution, encoded by the graphics card. Press the same shortcut again, or Stop on the recording bar, to finish; then you can watch it, trim it and save it.");
@@ -474,7 +490,9 @@ internal sealed class SettingsWindow : Window
             Combo("Frame rate", "60 is smoothest for scrolling and games; 30 makes smaller files.",
                 new[] { (60, "60 frames per second"), (30, "30 frames per second") }, () => S.RecordFps, v => S.RecordFps = v),
             Combo("Quality", "Higher quality makes bigger files. At 1920 × 1080 and 60 fps: about 9, 15 or 27 Mbit/s.",
-                new[] { (RecordQuality.Standard, "Standard"), (RecordQuality.High, "High"), (RecordQuality.Maximum, "Maximum") }, () => S.RecordQuality, v => S.RecordQuality = v)));
+                new[] { (RecordQuality.Standard, "Standard"), (RecordQuality.High, "High"), (RecordQuality.Maximum, "Maximum") }, () => S.RecordQuality, v => S.RecordQuality = v),
+            Row("Keep saved videos under", "For upload limits (Discord, email…). Bigger recordings are re-encoded to fit: lower bit rate and frame rate (down to 15 fps) first, a smaller picture only when that isn't enough.",
+                VideoLimit())));
         p.Children.Add(Card(
             Toggle("Record the computer's sound", "Everything you would hear from the speakers or headphones.", () => S.RecordSystemAudio, v => S.RecordSystemAudio = v),
             Toggle("Record the microphone", "The default microphone in Windows sound settings.", () => S.RecordMic, v => S.RecordMic = v),
@@ -506,7 +524,7 @@ internal sealed class SettingsWindow : Window
         ffButtons.Children.Add(choose);
         ffButtons.Children.Add(auto);
         p.Children.Add(Card(
-            Row("Animated GIF", "Built in. In the recording window, GIF / WebM ▾ › Animated GIF: frame rate, width, colours, dithering, speed and looping.", null),
+            Row("Animated GIF", "Built in. In the recording window, GIF / WebM ▾ › Animated GIF: frame rate, width, colours, dithering, speed, looping and a file size limit.", null),
             Row("WebM video", "Uses the free ffmpeg tool (Windows has no WebM encoder): resolution, quality or bit rate, file size limit, frame rate, sound, VP9 or VP8, speed, and Intel GPU encoding.", null),
             Row("ffmpeg", null, ffButtons, ffText)));
         p.Children.Add(Secondary(new TextBlock { Text = "Your last GIF and WebM choices are remembered. Both save the part between the trim handles.", FontSize = 12, Margin = new Thickness(2, -8, 0, 12), TextWrapping = TextWrapping.Wrap }));

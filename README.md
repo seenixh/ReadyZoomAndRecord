@@ -85,6 +85,12 @@ After a capture, the **save menu** (right) offers:
 
 Settings › Capture › "After a capture" can skip the menu and save and/or copy straight away.
 
+**Keep the file under** (in the save menu and Settings › Capture) sets a file size, for forms and chats that limit
+uploads. Saving keeps the full picture whenever it can: JPEG quality comes down (no lower than 40), and PNG, TIFF, BMP and
+GIF switch to the picture's exact colours or a 256-colour palette. Only if that still isn't small enough is the picture
+made smaller, as large as fits. The save menu shows what it will do before you save, for example *PNG, 256 colours, 115 KB*
+or *1289 × 725, 256 colours, 60 KB*. Copy and Open in always use the full picture.
+
 <br clear="right">
 
 ## Screen recording
@@ -98,6 +104,12 @@ stop and discard; the bar and the dashed frame around the area never appear in t
 When you stop, a window plays the recording; drag the ends of the bar (or press I and O) to **trim** it, then Save,
 Save as, Copy file or Discard.
 
+**Keep the file under** (in that window and Settings › Recording) is for upload limits: Save, Save as and Copy file
+re-encode a recording, or the part you keep, that would be bigger. The bit rate comes down first, then the frame rate
+(no lower than 15 fps), and the resolution only when the budget is too thin for it. The window says beforehand what it
+will do, e.g. *It is about 21.7 MB. Saving re-encodes it to fit: 2560 × 1440, 15 fps.* This uses Windows' own (hardware)
+encoder, so it is quick and needs nothing installed.
+
 ![The recording window: the video, a trim bar with both ends dragged in, "keeping 0:02.0 – 0:09.2", and the Save buttons](docs/screenshots/recording-editor.png)
 
 **GIF / WebM ▾** in that window saves the kept part in other formats:
@@ -108,11 +120,12 @@ Save as, Copy file or Discard.
 </p>
 
 * **Animated GIF** (built in, nothing to install): frame rate 5–30 fps (shows how many frames that makes), width,
-  number of colours (16–256), dithering, playback speed (0.5×–4×) and loop forever or play once. Each frame stores
-  only what changed, so screen recordings make small GIFs.
+  number of colours (16–256), dithering, playback speed (0.5×–4×), loop forever or play once, and a **file size limit**
+  (a GIF that comes out bigger is made again with dithering off, a lower frame rate, fewer colours, and only then a
+  narrower picture). Each frame stores only what changed, so screen recordings make small GIFs.
 * **WebM** (needs the free ffmpeg tool, found automatically or chosen in Settings › Recording; for example
   `winget install Gyan.FFmpeg`): resolution, automatic quality or a fixed bit rate, a **file size limit** (it lowers
-  the frame rate or resolution when a clip can't fit otherwise, and re-encodes until it fits), frame rate, playback
+  the frame rate first and the resolution last when a clip can't fit otherwise, and re-encodes until it fits), frame rate, playback
   speed, sound on/off and its quality (Opus), VP9 or VP8, encoding speed, and encoding on an Intel graphics card
   (Quick Sync) where available.
 
@@ -172,6 +185,8 @@ The same page links to this repository, its releases and issues.
   `--test-scroll out.png`, `--test-ocr picture.png out`, `--test-winsnap out.png`, `--test-editors out`,
   `--test-gif in.mp4 out.gif fps width colours dither(0/1) speed start end`,
   `--test-webm in.mp4 out.webm height kbps sizeMB audio(0/1) vp9|vp8 gpu(0/1) speed start end`,
-  `--test-update pretendVersion out scratch.exe` (downloads the latest release and swaps it in for a scratch copy).
+  `--test-update pretendVersion out scratch.exe` (downloads the latest release and swaps it in for a scratch copy),
+  `--test-fitimage in.png out.(png|jpg|bmp|tif|gif) limitKB [jpegQuality]`, `--test-fitmp4 in.mp4 out.mp4 limitMB start end [fps]`,
+  `--test-fitgif in.mp4 out.gif limitMB fps width start end`.
   Each writes its result to a `.txt` next to the output. `READYZOOM_FRAME_DUMP=file.png` makes the CPU live renderer
   save one frame.

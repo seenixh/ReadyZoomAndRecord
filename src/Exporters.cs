@@ -20,7 +20,12 @@ internal sealed class GifOptions
     public int Colors = 256;
     public bool Dither, Loop = true;
     public double Speed = 1;
+    public double TargetMB;           // 0 = no limit
+    public GifOptions Clone() => (GifOptions)MemberwiseClone();
 }
+
+/// <summary>What a GIF made to fit a size ended up as.</summary>
+internal sealed record GifFitResult(long Bytes, int Width, int Height, int Fps, int Colors, bool Dither, int Frames, int Attempts, bool Fits);
 
 /// <summary>Turns (part of) a recording into an animated GIF, using only what Windows provides.</summary>
 internal static class GifExport
@@ -72,6 +77,53 @@ internal static class GifExport
             File.Move(tmp, dst, true);
             return frames;
         }, ct);
+
+    /// <summary>
+    /// Makes the GIF, then while it is over the size limit makes it again with less: dithering off, a lower frame rate
+    /// (down to 8 fps), fewer colours (down to 64) and only then a narrower picture. Each try aims from the last size.
+    /// </summary>
+    public static async Task<GifFitResult> RunToFitAsync(string src, string dst, TimeSpan start, TimeSpan end, GifOptions o,
+                                                         Action<double>? progress, Action<string>? status, CancellationToken ct)
+    {
+        long limit = o.TargetMB > 0 ? (long)(o.TargetMB * 1024 * 1024) : long.MaxValue;
+        var opt = o.Clone();
+        int srcW, srcH;
+        using (var r = new MfReader(src)) { srcW = r.Width; srcH = r.Height; }
+        int minFps = Math.Min(8, o.Fps);
+        const int MaxAttempts = 5;
+        string tmp = dst + ".fit.gif";
+        long size = 0;
+        int frames = 0, attempt = 0;
+        try
+        {
+            while (true)
+            {
+                attempt++;
+                var (w, h) = OutputSize(srcW, srcH, opt.Width);
+                if (attempt > 1) status?.Invoke($"It came out at {SizeText.Bytes(size)}: trying {w} × {h}, {opt.Fps} fps, {opt.Colors} colours (try {attempt})…");
+                frames = await RunAsync(src, tmp, start, end, opt, progress, ct);
+                size = new FileInfo(tmp).Length;
+                Log.Write($"GIF fit try {attempt}: {w}x{h} {opt.Fps}fps {opt.Colors} colours dither={opt.Dither} -> {size / 1024} KB (limit {(limit == long.MaxValue ? 0 : limit / 1024)} KB)");
+                if (size <= limit || attempt >= MaxAttempts) break;
+                double need = limit * 0.92 / size;
+                var before = (opt.Dither, opt.Fps, opt.Colors, w);
+                if (opt.Dither) { opt.Dither = false; need /= 0.75; }
+                if (need < 1 && opt.Fps > minFps)
+                {
+                    int f = Math.Max(minFps, (int)Math.Floor(opt.Fps * need));
+                    need /= f / (double)opt.Fps;
+                    opt.Fps = f;
+                }
+                if (need < 1 && opt.Colors > 64) { opt.Colors = 64; need /= 0.85; }
+                if (need < 1) opt.Width = Math.Max(64, (int)(w * Math.Sqrt(need)));
+                if (before == (opt.Dither, opt.Fps, opt.Colors, OutputSize(srcW, srcH, opt.Width).w)) break;     // nothing left to lower
+            }
+            File.Move(tmp, dst, true);
+            var (fw, fh) = OutputSize(srcW, srcH, opt.Width);
+            return new GifFitResult(size, fw, fh, opt.Fps, opt.Colors, opt.Dither, frames, attempt, size <= limit);
+        }
+        finally { try { File.Delete(tmp); } catch { } }
+    }
 
     static void Scale(uint[] src, int sw, int sh, uint[] dst, int dw, int dh)
     {
@@ -227,14 +279,9 @@ internal static class WebmExport
     static string T(TimeSpan t) => t.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture);
     static string N(double v) => v.ToString("0.####", CultureInfo.InvariantCulture);
 
-    /// <summary>Below about this many bits per pixel per frame, screen video turns to mush (and VP9 stops obeying the budget).</summary>
-    public const double MinBitsPerPixel = 0.02;
-    static readonly int[] Heights = { 2160, 1440, 1080, 900, 720, 540, 480, 360, 240 };
-
     public sealed record Plan(int Width, int Height, int Fps, int VideoKbps, int AudioKbps, bool Lowered);
 
-    static int WidthFor(VideoInfo src, int h) => Math.Max(2, (int)Math.Round(src.Width * (double)h / src.Height / 2) * 2);
-    static double Bpp(int kbps, int w, int h, int fps) => kbps * 1000.0 / ((double)w * h * Math.Max(1, fps));
+    static int WidthFor(VideoInfo src, int h) => VideoFit.WidthFor(src, h);
 
     /// <summary>The output size, frame rate and bit rates for these options (fitting a size limit when there is one).</summary>
     public static Plan MakePlan(VideoInfo src, TimeSpan start, TimeSpan end, WebmOptions o)
@@ -255,22 +302,8 @@ internal static class WebmExport
         return new Plan(WidthFor(src, h), h, fps, videoK, audioK, lowered);
     }
 
-    /// <summary>Lowers the frame rate, then the resolution, until each frame gets enough bits.</summary>
-    static (int h, int fps, bool lowered) Fit(VideoInfo src, int h, int fps, int videoK)
-    {
-        bool lowered = false;
-        while (Bpp(videoK, WidthFor(src, h), h, fps) < MinBitsPerPixel)
-        {
-            int lower = Heights.FirstOrDefault(x => x < h);
-            if (fps > 30) fps = 30;
-            else if (h > 720 && lower > 0) h = lower;
-            else if (fps > 15) fps = fps > 20 ? 20 : 15;
-            else if (h > 360 && lower > 0) h = lower;
-            else break;
-            lowered = true;
-        }
-        return (h, fps, lowered);
-    }
+    /// <summary>Lowers the frame rate, then the resolution, until each frame gets enough bits (resolution is kept longest).</summary>
+    static (int h, int fps, bool lowered) Fit(VideoInfo src, int h, int fps, int videoK) => VideoFit.Fit(src, h, fps, videoK);
 
     public static async Task<WebmResult> RunAsync(string ffmpeg, string src, string dst, TimeSpan start, TimeSpan end, VideoInfo info,
                                                   WebmOptions o, Action<double>? progress, Action<string>? status, CancellationToken ct)

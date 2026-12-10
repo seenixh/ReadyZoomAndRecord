@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -25,7 +26,11 @@ internal sealed class CaptureResultWindow : Window
     readonly Image preview = new() { Stretch = Stretch.Uniform, MaxWidth = 600, MaxHeight = 340, Cursor = Cursors.Hand };
     readonly TextBlock sizeText = new() { FontSize = 13, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(10, 0, 0, 2) };
     readonly TextBlock status = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+    readonly TextBlock sizeNote = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
     readonly Button openIn;
+    readonly UniformGrid tiles = new() { Columns = 4, Margin = new Thickness(-4, 12, -4, 0) };
+    int estimateToken;
+    bool saving;
 
     public CaptureResultWindow(App app, BitmapSource image, string kind, string? windowTitle)
     {
@@ -60,7 +65,6 @@ internal sealed class CaptureResultWindow : Window
         RenderOptions.SetBitmapScalingMode(preview, BitmapScalingMode.HighQuality);
         root.Children.Add(frame);
 
-        var tiles = new UniformGrid { Columns = 4, Margin = new Thickness(-4, 12, -4, 0) };
         tiles.Children.Add(Tile("", "Save", "Ctrl+S", Save, accent: true));
         tiles.Children.Add(Tile("", "Save as…", "Ctrl+Shift+S", SaveAs));
         tiles.Children.Add(Tile("", "Copy", "Ctrl+C", Copy));
@@ -71,6 +75,22 @@ internal sealed class CaptureResultWindow : Window
         tiles.Children.Add(Tile("", "Copy text", "T", CopyText));
         tiles.Children.Add(Tile("", "Pin to screen", "P", Pin));
         root.Children.Add(tiles);
+
+        // Keep the file under a size (Settings › Capture has the same choice).
+        var limitRow = new DockPanel { Margin = new Thickness(0, 12, 0, 0) };
+        var limitLabel = new TextBlock { Text = "Keep the file under", FontSize = 13, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+        var limit = new SizeLimitBox(SizeLimitBox.PicturePresetsKB, S.CaptureMaxKB, false, 10, 130)
+        {
+            ToolTip = "Save makes the picture fit: lower quality or fewer colours first, a smaller picture only if that isn't enough",
+        };
+        limit.Changed += v => { S.CaptureMaxKB = v; app.Changed(); UpdateEstimate(); };
+        DockPanel.SetDock(limitLabel, Dock.Left);
+        DockPanel.SetDock(limit, Dock.Left);
+        limitRow.Children.Add(limitLabel);
+        limitRow.Children.Add(limit);
+        sizeNote.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+        limitRow.Children.Add(sizeNote);
+        root.Children.Add(limitRow);
 
         var foot = new DockPanel { Margin = new Thickness(0, 12, 0, 0), LastChildFill = true };
         var close = new Button { Content = "Close", Padding = new Thickness(18, 5, 18, 5) };
@@ -104,6 +124,31 @@ internal sealed class CaptureResultWindow : Window
         preview.Source = image;
         sizeText.Text = $"{image.PixelWidth} × {image.PixelHeight} px";
         tempPath = null;
+        UpdateEstimate();
+    }
+
+    /// <summary>How big the file will be, and with a size limit, what Save will do to fit it (worked out in the background).</summary>
+    async void UpdateEstimate()
+    {
+        int token = ++estimateToken;
+        long limit = Output.Limit(S);
+        var fmt = S.CaptureFormat;
+        string f = fmt.ToString().ToUpperInvariant();
+        sizeNote.Text = limit > 0 ? "Working out the size…" : "";
+        try
+        {
+            var r = await ImageFit.RunAsync(image, fmt, S.JpegQuality, limit > 0 ? limit : long.MaxValue);
+            if (token != estimateToken) return;
+            sizeNote.Text = limit <= 0 ? $"{f} file: about {SizeText.Bytes(r.Bytes.Length)}"
+                : !r.Changed ? $"Fits as it is: {f}, {SizeText.Bytes(r.Bytes.Length)}"
+                : r.Fits ? $"Save makes it fit: {f}, {r.Describe()}"
+                : $"Can't get under {SizeText.Bytes(limit)}; smallest is {r.Describe()}";
+        }
+        catch (Exception ex)
+        {
+            Log.Error("size estimate", ex);
+            if (token == estimateToken) sizeNote.Text = "";
+        }
     }
 
     Button Tile(string glyph, string text, string keys, Action click, bool accent = false)
@@ -146,19 +191,29 @@ internal sealed class CaptureResultWindow : Window
         Run(a);
     }
 
-    void Save()
-    {
-        string path = Output.Save(image, S, kind, windowTitle);
-        app.NotifySaved(path);
-        Close();
-    }
+    void Save() => _ = SaveAsync(false);
 
-    void SaveAs()
+    void SaveAs() => _ = SaveAsync(true);
+
+    async Task SaveAsync(bool ask)
     {
-        string? path = Output.SaveAs(image, S, kind, windowTitle, this);
-        if (path == null) return;
-        app.NotifySaved(path);
-        Close();
+        if (saving) return;
+        saving = true;
+        tiles.IsEnabled = false;
+        try
+        {
+            if (!ask && Output.Limit(S) > 0) status.Text = $"Saving under {SizeText.Kb(S.CaptureMaxKB)}…";
+            var saved = ask ? await Output.SaveAsAsync(image, S, kind, windowTitle, this) : await Output.SaveAsync(image, S, kind, windowTitle);
+            if (saved == null) return;
+            app.NotifySaved(saved);
+            Close();
+        }
+        catch (Exception ex) { Log.Error("capture save", ex); status.Text = "That didn't work: " + ex.Message; }
+        finally
+        {
+            saving = false;
+            tiles.IsEnabled = true;
+        }
     }
 
     void Copy()
@@ -399,7 +454,11 @@ internal sealed class PinWindow : Window
         var menu = new ContextMenu();
         void Add(string header, Action a) { var i = new MenuItem { Header = header }; i.Click += (_, _) => a(); menu.Items.Add(i); }
         Add("Copy", () => Output.CopyImage(image));
-        Add("Save as…", () => { var p = Output.SaveAs(image, app.Settings, "Pinned", null, this); if (p != null) app.NotifySaved(p); });
+        Add("Save as…", async () =>
+        {
+            try { if (await Output.SaveAsAsync(image, app.Settings, "Pinned", null, this) is { } saved) app.NotifySaved(saved); }
+            catch (Exception ex) { Log.Error("pin save", ex); MessageBox.Show(this, "Couldn't save: " + ex.Message, "Ready Zoom and Record"); }
+        });
         Add("Actual size", () => { zoom = 1; Opacity = 1; ApplyZoom(); });
         menu.Items.Add(new Separator());
         Add("Close", Close);

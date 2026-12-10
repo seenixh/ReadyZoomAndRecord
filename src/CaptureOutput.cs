@@ -11,6 +11,15 @@ using System.Windows.Media.Imaging;
 
 namespace ReadyZoom;
 
+/// <summary>A saved picture: where, and (with a size limit) what it took to fit.</summary>
+internal sealed record SavedPicture(string Path, ImageFitResult? Fit, long Limit)
+{
+    /// <summary>A line for the "Saved" message when the size limit changed anything, otherwise null.</summary>
+    public string? Note => Fit is not { Changed: true } f ? null
+        : f.Fits ? $"Under {SizeText.Bytes(Limit)}: {f.Describe()}"
+        : $"Couldn't get under {SizeText.Bytes(Limit)}; smallest was {f.Describe()}";
+}
+
 /// <summary>Saving, copying, printing and reading text from captured pictures.</summary>
 internal static class Output
 {
@@ -49,50 +58,83 @@ internal static class Output
         return path;
     }
 
-    public static void Write(BitmapSource bmp, string path, ImageFormat format, int jpegQuality)
+    /// <summary>The file a picture makes in this format, exactly as the pixels are (no conversion).</summary>
+    public static byte[] EncodeAs(BitmapSource frame, ImageFormat format, int jpegQuality)
     {
         BitmapEncoder enc = format switch
         {
-            ImageFormat.Jpeg => new JpegBitmapEncoder { QualityLevel = jpegQuality },
+            ImageFormat.Jpeg => new JpegBitmapEncoder { QualityLevel = Math.Clamp(jpegQuality, 1, 100) },
             ImageFormat.Bmp => new BmpBitmapEncoder(),
             ImageFormat.Tiff => new TiffBitmapEncoder { Compression = TiffCompressOption.Lzw },
             ImageFormat.Gif => new GifBitmapEncoder(),
             _ => new PngBitmapEncoder(),
         };
+        enc.Frames.Add(BitmapFrame.Create(frame));
+        using var ms = new MemoryStream();
+        enc.Save(ms);
+        return ms.ToArray();
+    }
+
+    /// <summary>The file a picture makes in this format, as saved with no size limit.</summary>
+    public static byte[] Encode(BitmapSource bmp, ImageFormat format, int jpegQuality)
+    {
         BitmapSource frame = bmp;
         if (format is ImageFormat.Jpeg or ImageFormat.Bmp && bmp.Format != PixelFormats.Bgr32)
             frame = new FormatConvertedBitmap(bmp, PixelFormats.Bgr32, null, 0);    // no alpha in these formats
-        enc.Frames.Add(BitmapFrame.Create(frame));
+        return EncodeAs(frame, format, jpegQuality);
+    }
+
+    public static void Write(BitmapSource bmp, string path, ImageFormat format, int jpegQuality) =>
+        WriteBytes(Encode(bmp, format, jpegQuality), path);
+
+    static void WriteBytes(byte[] data, string path)
+    {
         string tmp = path + ".part";
-        using (var fs = File.Create(tmp)) enc.Save(fs);
+        File.WriteAllBytes(tmp, data);
         File.Move(tmp, path, true);
     }
 
-    /// <summary>Saves straight to the capture folder with the preferred format and name. Returns the file path.</summary>
-    public static string Save(BitmapSource bmp, AppSettings s, string kind, string? window)
+    /// <summary>The size limit for saved pictures in bytes (0: none).</summary>
+    public static long Limit(AppSettings s) => s.CaptureMaxKB > 0 ? (long)(s.CaptureMaxKB * 1024) : 0;
+
+    /// <summary>Writes the picture, made to fit the size limit in Settings when there is one (on a worker thread).</summary>
+    static async Task<SavedPicture> WriteFittedAsync(BitmapSource bmp, string path, ImageFormat format, AppSettings s)
+    {
+        long limit = Limit(s);
+        if (limit <= 0)
+        {
+            Write(bmp, path, format, s.JpegQuality);
+            return new SavedPicture(path, null, limit);
+        }
+        var fit = await ImageFit.RunAsync(bmp, format, s.JpegQuality, limit);
+        await Task.Run(() => WriteBytes(fit.Bytes, path));
+        Log.Write($"Saved {Path.GetFileName(path)} under {limit / 1024} KB: {fit.Describe()} (from {fit.SourceWidth}x{fit.SourceHeight}, fits {fit.Fits})");
+        return new SavedPicture(path, fit, limit);
+    }
+
+    /// <summary>Saves straight to the capture folder with the preferred format and name.</summary>
+    public static Task<SavedPicture> SaveAsync(BitmapSource bmp, AppSettings s, string kind, string? window)
     {
         Directory.CreateDirectory(s.SaveFolder);
         string path = Unique(s.SaveFolder, MakeName(s.FileNamePattern, kind, window, Extension(s.CaptureFormat)));
-        Write(bmp, path, s.CaptureFormat, s.JpegQuality);
-        return path;
+        return WriteFittedAsync(bmp, path, s.CaptureFormat, s);
     }
 
-    /// <summary>Asks where to save. Returns the path, or null when cancelled.</summary>
-    public static string? SaveAs(BitmapSource bmp, AppSettings s, string kind, string? window, Window? owner)
+    /// <summary>Asks where to save. Null when cancelled.</summary>
+    public static async Task<SavedPicture?> SaveAsAsync(BitmapSource bmp, AppSettings s, string kind, string? window, Window? owner)
     {
         Directory.CreateDirectory(s.SaveFolder);
         var formats = new[] { ImageFormat.Png, ImageFormat.Jpeg, ImageFormat.Bmp, ImageFormat.Tiff, ImageFormat.Gif };
         var dlg = new Microsoft.Win32.SaveFileDialog
         {
-            Title = "Save capture", InitialDirectory = s.SaveFolder,
+            Title = Limit(s) > 0 ? $"Save capture (kept under {SizeText.Kb(s.CaptureMaxKB)})" : "Save capture", InitialDirectory = s.SaveFolder,
             FileName = MakeName(s.FileNamePattern, kind, window, Extension(s.CaptureFormat)),
             Filter = "PNG image|*.png|JPEG image|*.jpg;*.jpeg|Bitmap|*.bmp|TIFF image|*.tif;*.tiff|GIF image|*.gif",
             FilterIndex = Array.IndexOf(formats, s.CaptureFormat) + 1, AddExtension = true,
         };
         if (dlg.ShowDialog(owner) != true) return null;
         var fmt = FormatFromPath(dlg.FileName, formats[Math.Clamp(dlg.FilterIndex - 1, 0, formats.Length - 1)]);
-        Write(bmp, dlg.FileName, fmt, s.JpegQuality);
-        return dlg.FileName;
+        return await WriteFittedAsync(bmp, dlg.FileName, fmt, s);
     }
 
     /// <summary>A PNG in the temp folder, for handing the picture to another app.</summary>

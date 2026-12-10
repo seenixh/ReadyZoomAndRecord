@@ -44,7 +44,7 @@ internal sealed class ExportDialog : Window
     {
         this.app = app; this.kind = kind; this.source = source; this.info = info; this.start = start; this.end = end; this.title = title;
         var s = app.Settings;
-        gif = new GifOptions { Fps = s.GifFps, Width = s.GifWidth, Colors = s.GifColors, Dither = s.GifDither, Loop = s.GifLoop, Speed = s.GifSpeed };
+        gif = new GifOptions { Fps = s.GifFps, Width = s.GifWidth, Colors = s.GifColors, Dither = s.GifDither, Loop = s.GifLoop, Speed = s.GifSpeed, TargetMB = s.GifTargetMB };
         webm = new WebmOptions
         {
             Height = s.WebmHeight, BitrateKbps = s.WebmBitrate, TargetMB = s.WebmTargetMB, Audio = s.WebmAudio, AudioKbps = s.WebmAudioKbps,
@@ -214,6 +214,11 @@ internal sealed class ExportDialog : Window
             Combo(Speeds.Select(v => (v, X(v) + (v == 1 ? " (normal)" : ""))), gif.Speed, v => gif.Speed = v));
         Check("Smooth gradients (dithering): for photos and video; makes files bigger", gif.Dither, v => gif.Dither = v);
         Check("Loop forever (off: plays once and stops)", gif.Loop, v => gif.Loop = v);
+
+        var limit = new SizeLimitBox(SizeLimitBox.GifPresetsMB, gif.TargetMB, true, 0.1, 230);
+        limit.Changed += v => { gif.TargetMB = v; Refresh(); };
+        Row("File size limit", "For upload limits. If it comes out bigger, it is made again with dithering off, then a lower frame rate (down to 8), " +
+                               "then fewer colours, and only then a narrower picture.", limit);
     }
 
     // ------------------------------------------------------------------ WebM
@@ -253,7 +258,7 @@ internal sealed class ExportDialog : Window
         foreach (var mb in new[] { 8.0, 10, 25, 50, 100, 500 }) sizes.Add((mb, $"{mb:0} MB"));
         Row("File size limit", "For upload limits (Discord, email…). Overrides video quality.",
             ComboWithCustom(sizes, webm.TargetMB, "MB", v => webm.TargetMB = v, 20));
-        Check("To fit the size, lower the frame rate or resolution when needed", webm.FitBySizing, v => webm.FitBySizing = v);
+        Check("To fit the size, lower the frame rate (first) or the resolution (last) when needed", webm.FitBySizing, v => webm.FitBySizing = v);
 
         var fpsList = new List<(int, string)> { (0, $"Same as the recording ({info.Fps})") };
         foreach (var f in new[] { 60, 30, 24, 15 }) if (f < info.Fps) fpsList.Add((f, $"{f} frames per second"));
@@ -298,7 +303,9 @@ internal sealed class ExportDialog : Window
         if (kind == ExportKind.Gif)
         {
             var (w, h) = GifExport.OutputSize(info.Width, info.Height, gif.Width);
-            estimate.Text = $"{Seconds(gif.Speed):0.0} s of GIF at {w} × {h}. The size depends on how much moves: still screens make tiny GIFs.";
+            estimate.Text = $"{Seconds(gif.Speed):0.0} s of GIF at {w} × {h}. " + (gif.TargetMB > 0
+                ? $"Kept under {SizeText.Mb(gif.TargetMB)}: the frame rate, colours and (last) the width are lowered if it comes out bigger."
+                : "The size depends on how much moves: still screens make tiny GIFs.");
             save.IsEnabled = running == null;
             return;
         }
@@ -319,6 +326,7 @@ internal sealed class ExportDialog : Window
         if (kind == ExportKind.Gif)
         {
             s.GifFps = gif.Fps; s.GifWidth = gif.Width; s.GifColors = gif.Colors; s.GifDither = gif.Dither; s.GifLoop = gif.Loop; s.GifSpeed = gif.Speed;
+            s.GifTargetMB = gif.TargetMB;
         }
         else
         {
@@ -351,7 +359,19 @@ internal sealed class ExportDialog : Window
         void Progress(double v) => Dispatcher.BeginInvoke(() => progress.Value = v);
         try
         {
-            if (kind == ExportKind.Gif)
+            string? note = null;
+            if (kind == ExportKind.Gif && gif.TargetMB > 0)
+            {
+                var r = await GifExport.RunToFitAsync(source, dlg.FileName, start, end, gif, Progress, msg => Dispatcher.BeginInvoke(() => status.Text = msg), ct);
+                var (w0, h0) = GifExport.OutputSize(info.Width, info.Height, gif.Width);
+                note = (w0 != r.Width ? $"{r.Width} × {r.Height}, " : "") + (r.Fps != gif.Fps ? $"{r.Fps} fps, " : "") +
+                       (r.Colors != gif.Colors ? $"{r.Colors} colours, " : "") + SizeText.Bytes(r.Bytes);
+                note = (r.Fits ? $"Under {SizeText.Mb(gif.TargetMB)}: " : $"Couldn't get under {SizeText.Mb(gif.TargetMB)}: ") + note;
+                if (!r.Fits)
+                    MessageBox.Show(this, $"Saved, but it came out at {SizeText.Bytes(r.Bytes)}: this part doesn't fit in {SizeText.Mb(gif.TargetMB)} as a GIF. " +
+                                          "Try a shorter part, a faster playback speed, or WebM (much smaller for the same picture).", Title, MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            else if (kind == ExportKind.Gif)
             {
                 int frames = await GifExport.RunAsync(source, dlg.FileName, start, end, gif, Progress, ct);
                 Log.Write($"GIF saved: {frames} frames, {new FileInfo(dlg.FileName).Length / 1024} KB");
@@ -360,18 +380,21 @@ internal sealed class ExportDialog : Window
             {
                 var r = await WebmExport.RunAsync(ffmpeg!, source, dlg.FileName, start, end, info, webm, Progress,
                     msg => Dispatcher.BeginInvoke(() => status.Text = msg), ct);
+                if (webm.TargetMB > 0)
+                    note = $"{(r.Bytes <= webm.TargetMB * 1048576 ? "Under" : "Over")} {SizeText.Mb(webm.TargetMB)}: {r.Width} × {r.Height}, {r.Fps} fps, {SizeText.Bytes(r.Bytes)}";
                 if (webm.TargetMB > 0 && r.Bytes > webm.TargetMB * 1024 * 1024)
                     MessageBox.Show(this, $"Saved, but it came out at {r.Bytes / 1048576.0:0.0} MB: this clip doesn't fit in {webm.TargetMB:0.#} MB at a watchable quality. " +
                                           "Try a shorter part, a lower resolution or a faster playback speed.", Title, MessageBoxButton.OK, MessageBoxImage.Information);
             }
             running = null;
-            app.NotifySaved(dlg.FileName);
+            app.NotifySaved(dlg.FileName, note);
             DialogResult = true;
         }
         catch (OperationCanceledException)
         {
             status.Text = "Stopped. Nothing was saved.";
             try { File.Delete(dlg.FileName + ".part"); } catch { }
+            try { File.Delete(dlg.FileName + ".fit.gif.part"); } catch { }
         }
         catch (Exception ex)
         {

@@ -527,14 +527,14 @@ internal sealed class App : Application
         switch (Settings.AfterCapture)
         {
             case AfterCapture.Save:
-                NotifySaved(Output.Save(bmp, Settings, kind, title));
+                _ = SaveCaptureAsync(bmp, kind, title);
                 break;
             case AfterCapture.Copy:
                 tray?.ShowTip("Copied", Output.CopyImage(bmp) ? $"{bmp.PixelWidth} × {bmp.PixelHeight} picture copied to the clipboard." : "The clipboard was busy.");
                 break;
             case AfterCapture.SaveAndCopy:
                 Output.CopyImage(bmp);
-                NotifySaved(Output.Save(bmp, Settings, kind, title));
+                _ = SaveCaptureAsync(bmp, kind, title);
                 break;
             default:
                 var w = new CaptureResultWindow(this, bmp, kind, title);
@@ -543,8 +543,17 @@ internal sealed class App : Application
         }
     }
 
-    public void NotifySaved(string path) =>
-        tray?.ShowTip("Saved", $"{Path.GetFileName(path)}\nClick to show it in its folder.", () => ShowInFolder(path));
+    async Task SaveCaptureAsync(BitmapSource bmp, string kind, string? title)
+    {
+        try { NotifySaved(await Output.SaveAsync(bmp, Settings, kind, title)); }
+        catch (Exception ex) { Log.Error("save capture", ex); tray?.ShowTip("Couldn't save", ex.Message); }
+    }
+
+    public void NotifySaved(SavedPicture saved) => NotifySaved(saved.Path, saved.Note);
+
+    /// <summary>The "Saved" message; <paramref name="note"/> is an extra line (what a size limit changed, for example).</summary>
+    public void NotifySaved(string path, string? note = null) =>
+        tray?.ShowTip("Saved", $"{Path.GetFileName(path)}\n{(note != null ? note + "\n" : "")}Click to show it in its folder.", () => ShowInFolder(path));
 
     public static void ShowInFolder(string path)
     {
@@ -656,7 +665,23 @@ internal sealed class App : Application
             Directory.CreateDirectory(s.VideoFolder);
             string dest = Path.Combine(s.VideoFolder, Output.MakeName(s.FileNamePattern, "Recording", title, ".mp4"));
             for (int n = 2; File.Exists(dest); n++) dest = Path.Combine(s.VideoFolder, Path.GetFileNameWithoutExtension(dest) + $" ({n}).mp4");
-            File.Move(rec.FilePath, dest);
+            long limit = s.VideoMaxMB > 0 ? (long)(s.VideoMaxMB * 1048576) : 0;
+            if (limit > 0 && new FileInfo(rec.FilePath).Length > limit)
+            {
+                // Over the size limit in Settings › Recording: re-encode it to fit, keeping the original if that fails.
+                try
+                {
+                    tray?.ShowTip("Making the recording smaller", $"Re-encoding it to fit {SizeText.Bytes(limit)}…");
+                    VideoInfo vi;
+                    using (var r = new MfReader(rec.FilePath)) vi = new VideoInfo(rec.Width, rec.Height, s.RecordFps, s.RecordSystemAudio || s.RecordMic, r.Duration);
+                    var fit = await Mp4Fit.RunAsync(rec.FilePath, dest, TimeSpan.Zero, vi.Duration, vi, limit, null, null, default);
+                    try { File.Delete(rec.FilePath); } catch { }
+                    NotifySaved(dest, (fit.Fits ? $"Under {SizeText.Bytes(limit)}: " : $"Couldn't get under {SizeText.Bytes(limit)}: ") + fit.Describe(vi));
+                    return;
+                }
+                catch (Exception ex) { Log.Error("fit recording", ex); }
+            }
+            File.Move(rec.FilePath, dest, true);
             NotifySaved(dest);
         }
     }

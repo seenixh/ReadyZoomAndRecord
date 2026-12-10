@@ -432,25 +432,26 @@ internal sealed class StillZoomWindow : Window
         catch (Exception ex) { Log.Error("copy color", ex); }
     }
 
-    void QuickSave()
+    async void QuickSave()
     {
         try
         {
-            string path = Output.Save(RenderView(), S, "Zoom", null);
-            ShowOsd($"Saved {System.IO.Path.GetFileName(path)}", 1.8);
+            if (Output.Limit(S) > 0) ShowOsd($"Saving under {SizeText.Kb(S.CaptureMaxKB)}…", 3);
+            var saved = await Output.SaveAsync(RenderView(), S, "Zoom", null);
+            ShowOsd($"Saved {System.IO.Path.GetFileName(saved.Path)}" + (saved.Note != null ? "  ·  " + saved.Note : ""), 2.2);
         }
         catch (Exception ex) { Log.Error("quick save", ex); ShowOsd("Could not save: " + ex.Message, 2.5); }
     }
 
-    void SaveAs()
+    async void SaveAs()
     {
         var bmp = RenderView();
         dialogOpen = true;
         Unconfine();
         try
         {
-            string? path = Output.SaveAs(bmp, S, "Zoom", null, this);
-            if (path != null) ShowOsd($"Saved {System.IO.Path.GetFileName(path)}", 1.6);
+            var saved = await Output.SaveAsAsync(bmp, S, "Zoom", null, this);
+            if (saved != null) ShowOsd($"Saved {System.IO.Path.GetFileName(saved.Path)}" + (saved.Note != null ? "  ·  " + saved.Note : ""), 2.2);
         }
         catch (Exception ex) { Log.Error("save as", ex); ShowOsd("Could not save: " + ex.Message, 2.5); }
         finally
