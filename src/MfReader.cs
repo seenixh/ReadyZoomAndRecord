@@ -86,7 +86,7 @@ internal sealed unsafe class MfReader : IDisposable
                 else { offX = offY = 0; }
             }
             Width = w & ~1; Height = h & ~1;
-            // Colour matrix: what the stream says, otherwise BT.709 for HD and BT.601 for SD. Video range unless stated.
+            // Color matrix: what the stream says, otherwise BT.709 for HD and BT.601 for SD. Video range unless stated.
             bt709 = TryU32(cur, MF_MT_YUV_MATRIX, out uint m) && m is 1 or 2 ? m == 1 : Height >= 720;
             fullRange = TryU32(cur, MF_MT_VIDEO_NOMINAL_RANGE, out uint r) && r == 1;
 

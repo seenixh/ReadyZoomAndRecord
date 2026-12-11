@@ -29,7 +29,7 @@ internal static class Kit
     static readonly Brush NoneBrush = Frozen(new SolidColorBrush(Color.FromRgb(0xE5, 0x39, 0x35)));
     const string SelectedTag = "selected";
 
-    static T Frozen<T>(T f) where T : Freezable { f.Freeze(); return f; }
+    public static T Frozen<T>(T f) where T : Freezable { f.Freeze(); return f; }
 
     public static Border Bar(UIElement child, HorizontalAlignment h = HorizontalAlignment.Center, VerticalAlignment v = VerticalAlignment.Top) => new()
     {
@@ -40,6 +40,10 @@ internal static class Kit
 
     public static Border Separator() =>
         new() { Width = 1, Height = 22, Margin = new Thickness(6, 0, 6, 0), Background = EdgeBrush, VerticalAlignment = VerticalAlignment.Center };
+
+    /// <summary>The line between groups in a tool strip down the side.</summary>
+    public static Border LineAcross() =>
+        new() { Width = 24, Height = 1, Margin = new Thickness(4, 5, 4, 5), Background = EdgeBrush, HorizontalAlignment = HorizontalAlignment.Center };
 
     public static Border IconButton(string geometry, string tip, Action click, Action? rightClick = null)
     {
@@ -121,7 +125,7 @@ internal static class Kit
         Margin = new Thickness(6, 0, 6, 0), TextWrapping = TextWrapping.Wrap, MaxWidth = 560,
     };
 
-    /// <summary>A colour sample; null shows a crossed-out square ("none").</summary>
+    /// <summary>A color sample; null shows a crossed-out square ("none").</summary>
     public static FrameworkElement Swatch(Color? c, double size = 18)
     {
         var g = new Grid { Width = size, Height = size, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 2, 0) };
@@ -193,16 +197,48 @@ internal abstract class Mark
     public Look Look;
     public FrameworkElement Visual { get; private set; } = null!;
     readonly TranslateTransform shift = new();
+    readonly RotateTransform turn = new();
 
     protected Mark(Look look) => Look = look;
     public abstract DrawTool Kind { get; }
     public Vector Offset => new(shift.X, shift.Y);
     public void SetOffset(Vector v) { shift.X = v.X; shift.Y = v.Y; }
 
+    // ---- rotation (emoji, symbols, stamps and text). The visual turns about its own top-left corner, so a text that
+    // grows while it is typed doesn't wander; rotating by hand moves it as well, so that its middle stays put.
+
+    public virtual bool CanRotate => false;
+    /// <summary>Degrees clockwise.</summary>
+    public double Angle => turn.Angle;
+    public void SetAngle(double degrees) => turn.Angle = degrees;
+    /// <summary>The point it turns about (the visual's top-left corner), moves included.</summary>
+    public Point Pivot => new Point(Canvas.GetLeft(Visual), Canvas.GetTop(Visual)) + Offset;
+    /// <summary>A point of its unrotated box (<see cref="Frame"/>) where it is on the surface, and back.</summary>
+    public Point ToWorld(Point p) => Angle == 0 ? p : Pivot + Rotate(p - Pivot, Angle);
+    public Point ToLocal(Point p) => Angle == 0 ? p : Pivot + Rotate(p - Pivot, -Angle);
+
+    public static Vector Rotate(Vector v, double degrees)
+    {
+        double r = degrees * Math.PI / 180, c = Math.Cos(r), s = Math.Sin(r);
+        return new Vector(v.X * c - v.Y * s, v.X * s + v.Y * c);
+    }
+
+    /// <summary>The upright box around a box of it once rotated.</summary>
+    protected Rect Turned(Rect r)
+    {
+        if (Angle == 0 || r.IsEmpty) return r;
+        var a = ToWorld(r.TopLeft);
+        var box = new Rect(a, a);
+        box.Union(ToWorld(r.TopRight));
+        box.Union(ToWorld(r.BottomRight));
+        box.Union(ToWorld(r.BottomLeft));
+        return box;
+    }
+
     protected void Place(FrameworkElement v, double x, double y)
     {
         Visual = v;
-        v.RenderTransform = shift;
+        v.RenderTransform = new TransformGroup { Children = { turn, shift } };
         v.Tag = this;
         Canvas.SetLeft(v, x);
         Canvas.SetTop(v, y);
@@ -228,6 +264,21 @@ internal abstract class Mark
         if (state is Look l) Look = l.Copy();
         Apply();
     }
+
+    // ---- grab points (moves included in every position)
+
+    /// <summary>The box its grab points sit on; null when it isn't resized that way.</summary>
+    public virtual Rect? Frame => null;
+    public virtual void SetFrame(Rect r) { }
+    /// <summary>Lines and arrows: their two ends, each with a grab point.</summary>
+    public virtual Point[]? Ends => null;
+    public virtual void SetEnd(int i, Point p) { }
+    /// <summary>A speech bubble's tail tip.</summary>
+    public virtual Point? Tail => null;
+    public virtual void SetTail(Point p) { }
+    /// <summary>Its size and shape, for undoing a resize.</summary>
+    public virtual object? SaveShape() => null;
+    public virtual void LoadShape(object s) { }
 
     protected static double Luma(Color c) => c.R * 0.3 + c.G * 0.59 + c.B * 0.11;
 }
@@ -285,6 +336,70 @@ internal sealed class ShapeMark : Mark
         var q = p - Offset;
         if (path.Fill != null && geom.FillContains(q)) return true;
         return geom.StrokeContains(new Pen(null, StrokeWidth + 2 * tol), q);
+    }
+
+    bool Boxed => kind is DrawTool.Rectangle or DrawTool.Ellipse;
+    bool Straight => kind is DrawTool.Line or DrawTool.Arrow;
+
+    Rect PointsBounds()
+    {
+        double x0 = Points.Min(q => q.X), y0 = Points.Min(q => q.Y), x1 = Points.Max(q => q.X), y1 = Points.Max(q => q.Y);
+        return new Rect(x0, y0, x1 - x0, y1 - y0);
+    }
+
+    public override Rect? Frame
+    {
+        get
+        {
+            if (Points.Count == 0 || Straight) return null;
+            var r = Boxed ? new Rect(Points[0], Points[^1]) : PointsBounds();
+            r.Offset(Offset);
+            return r;
+        }
+    }
+
+    /// <summary>Rectangles and ellipses take the new box; pen and highlighter strokes are stretched to it.</summary>
+    public override void SetFrame(Rect r)
+    {
+        if (Points.Count == 0) return;
+        r.Offset(-Offset.X, -Offset.Y);
+        if (Boxed)
+        {
+            Points.Clear();
+            Points.Add(r.TopLeft);
+            Points.Add(r.BottomRight);
+        }
+        else
+        {
+            var b = PointsBounds();
+            for (int i = 0; i < Points.Count; i++)
+            {
+                var q = Points[i];
+                double x = b.Width > 1e-6 ? r.X + (q.X - b.X) * r.Width / b.Width : q.X + (r.X - b.X);
+                double y = b.Height > 1e-6 ? r.Y + (q.Y - b.Y) * r.Height / b.Height : q.Y + (r.Y - b.Y);
+                Points[i] = new Point(x, y);
+            }
+        }
+        Rebuild();
+    }
+
+    public override Point[]? Ends => Straight && Points.Count >= 2 ? new[] { Points[0] + Offset, Points[^1] + Offset } : null;
+
+    public override void SetEnd(int i, Point p)
+    {
+        if (Points.Count < 2) return;
+        Points[i == 0 ? 0 : Points.Count - 1] = p - Offset;
+        Rebuild();
+    }
+
+    public override object? SaveShape() => Points.ToArray();
+
+    public override void LoadShape(object s)
+    {
+        if (s is not Point[] pts) return;
+        Points.Clear();
+        Points.AddRange(pts);
+        Rebuild();
     }
 
     Geometry Build()
@@ -345,7 +460,10 @@ internal sealed class ShapeMark : Mark
     }
 }
 
-/// <summary>A text box: typed in place, then shown as a label that can be moved and typed in again.</summary>
+/// <summary>
+/// A text box, or a speech bubble with text in it: typed in place, then shown as a label that can be moved, resized
+/// (it then keeps that width and wraps the text) and typed in again.
+/// </summary>
 internal sealed class TextMark : Mark
 {
     /// <summary>A text box with nothing around the text (so the app's theme can't add borders or padding).</summary>
@@ -354,30 +472,51 @@ internal sealed class TextMark : Mark
 
     public readonly Border Outer, Inner;
     public readonly TextBox Box;
-    public readonly double Grab;          // the ring round the text that moves it while typing
-    readonly Point origin;
+    public readonly double Grab;          // the ring around the text that moves it while typing
+    public readonly bool IsBubble;
+    readonly Grid holder = new();
+    readonly Path outline = new() { IsHitTestVisible = false, StrokeLineJoin = PenLineJoin.Round };   // a bubble's body and tail
+    Point origin;                         // the whole visual's top-left
+    double boxW, boxH;                    // the size the box was given (0: as big as the text)
+    Point tailAt;                         // a bubble's tail tip
 
-    public TextMark(Look look, Point textAt) : base(look)
+    /// <summary>A text that sizes itself to what is typed, starting at <paramref name="textAt"/>.</summary>
+    public TextMark(Look look, Point textAt) : this(look, new Rect(textAt.X - PadX(look, false), textAt.Y - PadTop(look, false), 0, 0), false) { }
+
+    /// <summary>A text box (or bubble) of a given size; a zero width or height means as big as the text.</summary>
+    public TextMark(Look look, Rect box, bool bubble) : base(look)
     {
+        IsBubble = bubble;
         Grab = GrabFor(look);
-        origin = new Point(textAt.X - Grab - PadX(look), textAt.Y - Grab - PadTop(look));
+        origin = new Point(box.X - Grab, box.Y - Grab);
+        boxW = box.Width;
+        boxH = box.Height;
+        tailAt = new Point(box.X + box.Width * 0.22, box.Bottom + Math.Max(box.Height * 0.7, 26 * look.Unit));
         Box = new TextBox
         {
             Style = PlainStyle, Template = PlainTemplate, AcceptsReturn = true, AcceptsTab = false, TextWrapping = TextWrapping.NoWrap,
             Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(0), MinHeight = 0,
             FocusVisualStyle = null, Cursor = Cursors.IBeam,
         };
-        Inner = new Border { Child = Box };
-        Outer = new Border { Child = Inner, Padding = new Thickness(Grab), Background = Brushes.Transparent, Cursor = Cursors.SizeAll };
+        Inner = new Border { Child = Box, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
+        // The outline sits on a canvas of no size, so the tail never makes the box bigger.
+        if (bubble) holder.Children.Add(new Canvas { Children = { outline }, IsHitTestVisible = false });
+        holder.Children.Add(Inner);
+        Outer = new Border { Child = holder, Padding = new Thickness(Grab), Background = Brushes.Transparent, Cursor = Cursors.SizeAll };
+        Inner.SizeChanged += (_, _) => Shape();
         Place(Outer, origin.X, origin.Y);
         SetEditing(false);
         Apply();
     }
 
-    public override DrawTool Kind => DrawTool.Text;
+    public override DrawTool Kind => IsBubble ? DrawTool.Bubble : DrawTool.Text;
+    public override bool CanRotate => !IsBubble;     // a bubble's tail aims at a point, so it stays level
     public static double GrabFor(Look l) => 7 * l.Unit;
-    static double PadX(Look l) => l.FontSize * 0.28;
-    static double PadTop(Look l) => l.FontSize * 0.06;
+    static double PadX(Look l, bool bubble) => bubble ? l.FontSize * 0.6 + l.Width : l.FontSize * 0.28;
+    static double PadTop(Look l, bool bubble) => bubble ? l.FontSize * 0.4 + l.Width / 2 : l.FontSize * 0.06;
+    static double PadBottom(Look l, bool bubble) => bubble ? l.FontSize * 0.45 + l.Width / 2 : l.FontSize * 0.1;
+    /// <summary>The box was given a width (the text wraps in it).</summary>
+    public bool FixedWidth => boxW > 0;
 
     public string Text { get => Box.Text; set => Box.Text = value; }
 
@@ -387,7 +526,7 @@ internal sealed class TextMark : Mark
         Box.Focusable = on;
         Box.IsHitTestVisible = on;
         Outer.IsHitTestVisible = on;
-        Box.MinWidth = on ? Math.Max(Look.FontSize * 0.6, 4 * Look.Unit) : 0;
+        Box.MinWidth = on && boxW <= 0 ? Math.Max(Look.FontSize * 0.6, 4 * Look.Unit) : 0;
     }
 
     public override void Apply()
@@ -400,20 +539,41 @@ internal sealed class TextMark : Mark
         Box.TextDecorations = L.Underline ? TextDecorations.Underline : null;
         Box.Foreground = new SolidColorBrush(L.Color);
         Box.CaretBrush = new SolidColorBrush(L.Color);
-        Box.Effect = L.Shadow
+        Box.Effect = L.Shadow && !IsBubble
             ? new DropShadowEffect
             {
                 Color = Luma(L.Color) > 150 ? Colors.Black : Colors.White, ShadowDepth = 1.6 * L.Unit, Direction = 315,
                 BlurRadius = 4 * L.Unit, Opacity = 0.85,
             }
             : null;
-        Inner.Background = L.Back is Color b ? new SolidColorBrush(b) : null;
-        Inner.Padding = new Thickness(PadX(L), PadTop(L), PadX(L), L.FontSize * 0.1);
-        Inner.CornerRadius = new CornerRadius(L.FontSize * 0.18);
-        if (!Box.IsReadOnly) Box.MinWidth = Math.Max(L.FontSize * 0.6, 4 * L.Unit);
+        // A bubble's shadow falls behind the whole bubble.
+        holder.Effect = L.Shadow && IsBubble
+            ? new DropShadowEffect { Color = Colors.Black, ShadowDepth = 3 * L.Unit, Direction = 300, BlurRadius = 10 * L.Unit, Opacity = 0.4 }
+            : null;
+        if (IsBubble)
+        {
+            Inner.Background = null;
+            outline.Fill = L.Back is Color f ? new SolidColorBrush(f) : null;
+            outline.Stroke = new SolidColorBrush(L.Color);
+            outline.StrokeThickness = L.Width;
+        }
+        else
+        {
+            Inner.Background = L.Back is Color b ? new SolidColorBrush(b) : null;
+            Inner.CornerRadius = new CornerRadius(L.FontSize * 0.18);
+        }
+        Inner.Padding = new Thickness(PadX(L, IsBubble), PadTop(L, IsBubble), PadX(L, IsBubble), PadBottom(L, IsBubble));
+        Inner.Width = boxW > 0 ? boxW : double.NaN;
+        Inner.MinHeight = boxH > 0 ? boxH : 0;
+        Box.TextWrapping = boxW > 0 ? TextWrapping.Wrap : TextWrapping.NoWrap;
+        if (!Box.IsReadOnly) Box.MinWidth = boxW > 0 ? 0 : Math.Max(L.FontSize * 0.6, 4 * L.Unit);
+        Canvas.SetLeft(Outer, origin.X);
+        Canvas.SetTop(Outer, origin.Y);
+        Shape();
     }
 
-    public override Rect Bounds
+    /// <summary>The text box itself (moves included), without the ring that moves it or a bubble's tail.</summary>
+    public Rect InnerRect
     {
         get
         {
@@ -425,6 +585,87 @@ internal sealed class TextMark : Mark
             }
             return new Rect(origin.X + Grab + Offset.X, origin.Y + Grab + Offset.Y, size.Width, size.Height);
         }
+    }
+
+    public override Rect Bounds
+    {
+        get
+        {
+            var r = InnerRect;
+            if (IsBubble) r.Union(tailAt + Offset);
+            return Turned(r);
+        }
+    }
+
+    public override Rect? Frame => InnerRect;
+
+    /// <summary>The box (a bubble also by its tail).</summary>
+    public override bool Hit(Point p, double tol)
+    {
+        var r = InnerRect;
+        r.Inflate(tol, tol);
+        if (r.Contains(ToLocal(p))) return true;
+        return IsBubble && outline.Data is Geometry g && g.FillContains(p - Offset - new Vector(origin.X + Grab, origin.Y + Grab), tol, ToleranceType.Absolute);
+    }
+
+    public override void SetFrame(Rect r)
+    {
+        origin = new Point(r.X - Offset.X - Grab, r.Y - Offset.Y - Grab);
+        boxW = r.Width;
+        boxH = r.Height;
+        Apply();
+    }
+
+    public override Point? Tail => IsBubble ? tailAt + Offset : null;
+
+    public override void SetTail(Point p)
+    {
+        tailAt = p - Offset;
+        Shape();
+    }
+
+    public override object? SaveShape() => (origin, boxW, boxH, tailAt);
+
+    public override void LoadShape(object s)
+    {
+        if (s is not ValueTuple<Point, double, double, Point> t) return;
+        (origin, boxW, boxH, tailAt) = t;
+        Apply();
+    }
+
+    /// <summary>A bubble's outline: a rounded box joined to a tail that points at <see cref="tailAt"/>.</summary>
+    void Shape()
+    {
+        if (!IsBubble) return;
+        double w = Inner.ActualWidth, h = Inner.ActualHeight;
+        if (w <= 0 || h <= 0)
+        {
+            var r0 = InnerRect;
+            w = r0.Width;
+            h = r0.Height;
+        }
+        if (w <= 0 || h <= 0) return;
+        double radius = Math.Min(Math.Min(w, h) * 0.3, Math.Max(Look.FontSize, 8 * Look.Unit));
+        Geometry body = new RectangleGeometry(new Rect(0, 0, w, h), radius, radius);
+        var center = new Point(w / 2, h / 2);
+        var tip = tailAt - new Vector(origin.X + Grab, origin.Y + Grab);
+        var d = tip - center;
+        if (d.Length > 1e-6 && !new Rect(0, 0, w, h).Contains(tip))
+        {
+            var n = new Vector(-d.Y, d.X);
+            n.Normalize();
+            double half = Math.Min(w, h) * 0.17;
+            var tail = new StreamGeometry();
+            using (var c = tail.Open())
+            {
+                c.BeginFigure(center + n * half, true, true);
+                c.LineTo(tip, true, true);
+                c.LineTo(center - n * half, true, true);
+            }
+            body = new CombinedGeometry(GeometryCombineMode.Union, body, tail);
+        }
+        body.Freeze();
+        outline.Data = body;
     }
 
     public override object Save() => (Look.Copy(), Text);
@@ -447,10 +688,62 @@ internal sealed class TextMark : Mark
     }
 }
 
-/// <summary>A pixelated area. Moved, it pixelates the picture where it lands.</summary>
+/// <summary>A numbered circle; each one placed gets the next number.</summary>
+internal sealed class CounterMark : Mark
+{
+    public readonly int Number;
+    readonly Point center;
+    readonly Grid face = new() { IsHitTestVisible = false };
+    readonly Ellipse disc = new();
+    readonly TextBlock label = new()
+    {
+        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+        FontWeight = FontWeights.Bold, FontFamily = new FontFamily("Segoe UI"),
+    };
+
+    public CounterMark(Point center, int number, Look look) : base(look)
+    {
+        this.center = center;
+        Number = number;
+        label.Text = number.ToString();
+        face.Children.Add(disc);
+        face.Children.Add(label);
+        Place(face, center.X, center.Y);
+        Apply();
+    }
+
+    public override DrawTool Kind => DrawTool.Counter;
+    /// <summary>The circle's size follows the thickness setting.</summary>
+    double D => 16 * Look.Unit + Look.Width * 2.2;
+
+    public override Rect Bounds
+    {
+        get { double d = D; return new Rect(center.X - d / 2 + Offset.X, center.Y - d / 2 + Offset.Y, d, d); }
+    }
+
+    public override bool Hit(Point p, double tol) => (p - (center + Offset)).Length <= D / 2 + tol;
+
+    public override void Apply()
+    {
+        double d = D;
+        face.Width = face.Height = d;
+        Canvas.SetLeft(face, center.X - d / 2);
+        Canvas.SetTop(face, center.Y - d / 2);
+        bool light = Luma(Look.Color) > 150;
+        disc.Fill = new SolidColorBrush(Look.Color);
+        disc.Stroke = light ? new SolidColorBrush(Color.FromArgb(0xB0, 0, 0, 0)) : Brushes.White;
+        disc.StrokeThickness = Math.Max(Look.Unit, d * 0.06);
+        label.Foreground = light ? Brushes.Black : Brushes.White;
+        label.FontSize = d * (Number >= 100 ? 0.38 : Number >= 10 ? 0.47 : 0.58);
+        label.Margin = new Thickness(0, 0, 0, d * 0.04);
+        face.Effect = new DropShadowEffect { Color = Colors.Black, ShadowDepth = 1.5 * Look.Unit, Direction = 300, BlurRadius = 5 * Look.Unit, Opacity = 0.45 };
+    }
+}
+
+/// <summary>A pixelated area. Moved or resized, it pixelates the picture where it lands.</summary>
 internal sealed class PixelMark : Mark
 {
-    public readonly Rect Area;
+    public Rect Area { get; private set; }
     readonly Image img = new() { Stretch = Stretch.Fill, IsHitTestVisible = false };
     readonly Func<Rect, int, ImageSource?> make;
 
@@ -464,6 +757,27 @@ internal sealed class PixelMark : Mark
         Place(img, area.X, area.Y);
         Apply();
     }
+
+    public override Rect? Frame => Bounds;
+
+    public override void SetFrame(Rect r)
+    {
+        r.Offset(-Offset.X, -Offset.Y);
+        SetArea(r);
+    }
+
+    void SetArea(Rect r)
+    {
+        Area = r;
+        img.Width = r.Width;
+        img.Height = r.Height;
+        Canvas.SetLeft(img, r.X);
+        Canvas.SetTop(img, r.Y);
+        Apply();
+    }
+
+    public override object? SaveShape() => Area;
+    public override void LoadShape(object s) { if (s is Rect r) SetArea(r); }
 
     public override DrawTool Kind => DrawTool.Pixelate;
     public bool HasImage => img.Source != null;
@@ -482,30 +796,137 @@ internal sealed class PixelMark : Mark
     public override void MoveDone() => Apply();
 }
 
+/// <summary>An emoji stamped on the picture, in color and sharp at any size.</summary>
+internal sealed class EmojiMark : Mark
+{
+    public Rect Area { get; private set; }
+    public string Emoji { get; private set; }
+    readonly Image img = new() { Stretch = Stretch.Uniform, IsHitTestVisible = false };
+
+    public EmojiMark(Rect area, string emoji, Look look) : base(look)
+    {
+        Emoji = emoji;
+        img.Source = EmojiArt.Image(emoji);
+        Place(img, area.X, area.Y);
+        SetArea(area);
+    }
+
+    public override DrawTool Kind => DrawTool.Emoji;
+    public override bool CanRotate => true;
+
+    /// <summary>Another emoji or stamp in its place. A stamp is wider than an emoji, so the box keeps its height and middle
+    /// and takes the new one's shape.</summary>
+    public void SetEmoji(string emoji)
+    {
+        double was = EmojiArt.Aspect(Emoji), now = EmojiArt.Aspect(emoji);
+        Emoji = emoji;
+        img.Source = EmojiArt.Image(emoji);
+        if (Math.Abs(was - now) > 0.01 && Area.Height > 0)
+        {
+            double w = Area.Height * now;
+            SetArea(new Rect(Area.X + (Area.Width - w) / 2, Area.Y, w, Area.Height));
+        }
+    }
+
+    void SetArea(Rect r)
+    {
+        Area = r;
+        img.Width = r.Width;
+        img.Height = r.Height;
+        Canvas.SetLeft(img, r.X);
+        Canvas.SetTop(img, r.Y);
+    }
+
+    Rect Box { get { var r = Area; r.Offset(Offset); return r; } }
+    public override Rect Bounds => Turned(Box);
+    public override Rect? Frame => Box;
+
+    public override bool Hit(Point p, double tol)
+    {
+        var b = Box;
+        b.Inflate(tol, tol);
+        return b.Contains(ToLocal(p));
+    }
+
+    public override void SetFrame(Rect r)
+    {
+        r.Offset(-Offset.X, -Offset.Y);
+        SetArea(r);
+    }
+
+    public override object? SaveShape() => Area;
+    public override void LoadShape(object s) { if (s is Rect r) SetArea(r); }
+    public override object Save() => (Look.Copy(), Emoji, Area);
+
+    public override void Load(object state)
+    {
+        if (state is ValueTuple<Look, string, Rect> s)
+        {
+            Look = s.Item1.Copy();
+            Emoji = s.Item2;
+            img.Source = EmojiArt.Image(Emoji);
+            SetArea(s.Item3);
+        }
+        Apply();
+    }
+
+    public override void Apply() { }
+}
+
 /// <summary>A copied part of the picture (a rectangle or a freehand outline), with an optional border and shadow.</summary>
 internal sealed class CutMark : Mark
 {
-    public readonly Rect Area;
+    public Rect Area { get; private set; }
     readonly Canvas box = new() { IsHitTestVisible = false };
+    readonly Image img;
     readonly Path edge = new() { StrokeLineJoin = PenLineJoin.Round };
-    readonly Geometry? shape;     // freehand outline, relative to the area; null = the whole rectangle
+    readonly Geometry? original;  // freehand outline, relative to the area as copied; null = the whole rectangle
+    readonly Size copied;
+    Geometry? shape;              // the outline at the current size
 
     public CutMark(Rect area, BitmapSource src, Geometry? shape, Look look) : base(look)
     {
-        Area = area;
-        this.shape = shape;
-        var img = new Image { Source = src, Width = area.Width, Height = area.Height, Stretch = Stretch.Fill };
-        if (shape != null) img.Clip = shape;
-        edge.Data = shape ?? new RectangleGeometry(new Rect(0, 0, area.Width, area.Height));
-        box.Width = area.Width;
-        box.Height = area.Height;
+        original = shape;
+        copied = area.Size;
+        img = new Image { Source = src, Stretch = Stretch.Fill };
         box.Children.Add(img);
         box.Children.Add(edge);
         Place(box, area.X, area.Y);
+        SetArea(area);
         Apply();
     }
 
     public override DrawTool Kind => DrawTool.Cutout;
+
+    /// <summary>Resizing stretches the copy (a zoomed-in callout, say).</summary>
+    public override Rect? Frame { get { var r = Area; r.Offset(Offset); return r; } }
+
+    public override void SetFrame(Rect r)
+    {
+        r.Offset(-Offset.X, -Offset.Y);
+        SetArea(r);
+    }
+
+    void SetArea(Rect r)
+    {
+        Area = r;
+        box.Width = img.Width = r.Width;
+        box.Height = img.Height = r.Height;
+        Canvas.SetLeft(box, r.X);
+        Canvas.SetTop(box, r.Y);
+        if (original != null)
+        {
+            var g = original.Clone();
+            g.Transform = new ScaleTransform(r.Width / copied.Width, r.Height / copied.Height);
+            g.Freeze();
+            shape = g;
+        }
+        img.Clip = shape;
+        edge.Data = shape ?? new RectangleGeometry(new Rect(0, 0, r.Width, r.Height));
+    }
+
+    public override object? SaveShape() => Area;
+    public override void LoadShape(object s) { if (s is Rect r) SetArea(r); }
 
     public override Rect Bounds
     {
@@ -537,7 +958,7 @@ internal sealed class CutMark : Mark
 
 /// <summary>
 /// Drawing on top of a picture or the screen, shared by still zoom, draw on screen and the capture editor: select and
-/// move, pen, highlighter, line, arrow, rectangle, ellipse, text, pixelate, copy a part, and eraser, with colours
+/// move, pen, highlighter, line, arrow, rectangle, ellipse, text, pixelate, copy a part, and eraser, with colors
 /// (your own too), thickness, fill, text formatting and undo/redo. Every drawing stays an object that can be selected,
 /// moved and changed. Drawing units are whatever the host's picture uses; <see cref="Zoom"/> tells how many screen
 /// units one drawing unit covers, so new drawings have the same on-screen size at any zoom.
@@ -551,15 +972,16 @@ internal sealed class Annotator
     };
     public static readonly string[] PaletteNames = { "Red", "Orange", "Yellow", "Green", "Blue", "Purple", "White", "Black" };
     static readonly double[] Sizes = { 2, 3, 5, 8, 12, 18, 26 };
-    static readonly double[] TextSizes = { 12, 14, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 80, 96 };
+    static readonly double[] TextSizes = { 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 60, 72 };   // points
+    const double PxPerPt = 96.0 / 72;
     static readonly double[] Opacities = { 0.2, 0.35, 0.5, 0.65, 0.8 };
     static readonly double[] FillAlphas = { 1, 0.75, 0.5, 0.25 };
     static readonly string[] LevelNames = { "Light", "Medium", "Heavy", "Very heavy" };
     static readonly int[] Blocks = { 5, 10, 16, 28 };
     static readonly string[] Popular =
     {
-        "Segoe UI", "Arial", "Calibri", "Cambria", "Comic Sans MS", "Consolas", "Courier New", "Georgia", "Impact",
-        "Segoe Print", "Segoe Script", "Tahoma", "Times New Roman", "Trebuchet MS", "Verdana",
+        "Arial", "Calibri", "Cambria", "Comic Sans MS", "Consolas", "Courier New", "Georgia", "Impact",
+        "Segoe Print", "Segoe Script", "Segoe UI", "Tahoma", "Times New Roman", "Trebuchet MS", "Verdana",
     };
     const int MaxCustom = 12;
 
@@ -579,14 +1001,19 @@ internal sealed class Annotator
     public Func<Rect, int, ImageSource?>? Pixelate { get; set; }
     /// <summary>A copy of the picture under a rectangle (drawing units). The copy-a-part tool only shows when set.</summary>
     public Func<Rect, BitmapSource?>? Crop { get; set; }
+    /// <summary>Crops the host's picture to a rectangle (drawing units). The crop tool only shows when set.</summary>
+    public Action<Rect>? CropPicture { get; set; }
     public Action<string, double>? Message { get; set; }
     /// <summary>Called when the user starts drawing (still zoom uses it to stop panning).</summary>
     public Action? DrawingStarted { get; set; }
+    /// <summary>Something was drawn, changed, undone or redone.</summary>
+    public event Action? Changed;
 
     public DrawTool Tool { get; private set; }
     public Color Color { get; private set; }
     public double Size { get; private set; }
-    public bool IsTyping => editing != null;
+    /// <summary>Text is being typed: in a text box on the picture, or in a box of the tool options (keys go to it then).</summary>
+    public bool IsTyping => editing != null || Keyboard.FocusedElement is TextBox;
     public bool HasDrawings => layer.Children.Count > 0;
     /// <summary>A drop-down list is open (still zoom must not close when it takes the focus).</summary>
     public bool MenuOpen => popup is { IsOpen: true };
@@ -596,15 +1023,16 @@ internal sealed class Annotator
     readonly List<(Border b, Color c)> swatches = new();
     StackPanel? swatchPanel;
     WrapPanel? options;
-    Ellipse? sizeDot;
+    Rectangle? sizeLine;
     Popup? popup;
+    PlacementMode listSide = PlacementMode.Bottom;     // where the emoji list opens: below a toolbar, or beside a tool strip
 
     Mark? selected;
     TextMark? editing;
     object? editBefore;
     bool editIsNew;
 
-    enum Drag { None, Move, Pen, Shape, Pixel, CutRect, CutFree, Erase }
+    enum Drag { None, Move, Pen, Shape, Pixel, CutRect, CutFree, Erase, Grip, TextBox, Bubble, CropNew, CropMove }
     Drag drag;
     Point downAt;
     Mark? dragMark;
@@ -614,6 +1042,27 @@ internal sealed class Annotator
     Rectangle? preview;
     Polyline? lasso;
     double selZoom = -1;
+
+    // Grab points: the 8 around a box, the two ends of a line or arrow, a bubble's tail.
+    // Emoji, symbols, stamps and text also have a round Turn grab point just beyond each corner, which rotates them.
+    enum Grip { TopLeft, Top, TopRight, Right, BottomRight, Bottom, BottomLeft, Left, Start, End, Tail, Turn }
+    readonly List<Shape> gripVisuals = new();
+    Grip grip;
+    Rect gripBox;                 // the drawing's unrotated box when the drag began
+    Point gripPivot;              // and the point it turned about, and how far it was turned
+    double gripAngle;
+    object? gripBefore;
+    Point turnCenter;             // rotating: the middle, which stays put
+    double turnStart;             // the pointer's direction from the middle when the drag began
+    (double Angle, Vector Offset) turnFrom;
+    static readonly Brush TurnGripBrush = Kit.Frozen(new SolidColorBrush(Color.FromRgb(0x2F, 0x6F, 0xE0)));
+    static readonly Lazy<Cursor> rotateCursor = new(MakeRotateCursor);
+
+    // The crop tool: the part to keep, shown with the rest dimmed.
+    Rect? cropArea;
+    Rect cropFrom;
+    readonly Path cropShade = new() { Fill = new SolidColorBrush(Color.FromArgb(0x90, 0, 0, 0)), Visibility = Visibility.Collapsed };
+    readonly Rectangle cropFrame = new() { Stroke = Brushes.White, StrokeDashArray = new DoubleCollection { 4, 3 }, Visibility = Visibility.Collapsed };
 
     sealed record Op(Action Undo, Action Redo);
     readonly Stack<Op> undo = new(), redo = new();
@@ -625,6 +1074,8 @@ internal sealed class Annotator
         Tool = Keepable(s.PenTool);
         Color = ParseColor(s.PenColor);
         Size = Math.Clamp(s.PenSize, 1, 40);
+        overlay.Children.Add(cropShade);
+        overlay.Children.Add(cropFrame);
         overlay.Children.Add(selOuter);
         overlay.Children.Add(selInner);
         Surface.Children.Add(layer);
@@ -638,7 +1089,7 @@ internal sealed class Annotator
 
     /// <summary>Tools worth starting with next time (the others are one-off jobs).</summary>
     static DrawTool Keepable(DrawTool t) =>
-        t is DrawTool.Eraser or DrawTool.Pixelate or DrawTool.Select or DrawTool.Cutout ? DrawTool.Pen : t;
+        t is DrawTool.Eraser or DrawTool.Pixelate or DrawTool.Select or DrawTool.Cutout or DrawTool.Crop or DrawTool.Emoji ? DrawTool.Pen : t;
 
     public void SaveTo(AppSettings s)
     {
@@ -651,7 +1102,7 @@ internal sealed class Annotator
 
     public static int BlockFor(int level) => Blocks[Math.Clamp(level, 0, Blocks.Length - 1)];
 
-    /// <summary>A blocky copy of part of a picture, for the pixelate tool (shown stretched with nearest-neighbour).</summary>
+    /// <summary>A blocky copy of part of a picture, for the pixelate tool (shown stretched with nearest-neighbor).</summary>
     public static ImageSource? PixelatedCopy(BitmapSource src, Int32Rect r, int block)
     {
         if (!Fit(src, ref r)) return null;
@@ -678,7 +1129,7 @@ internal sealed class Annotator
         return new Int32Rect(x, y, Math.Max(1, (int)Math.Ceiling(r.Right * k) - x), Math.Max(1, (int)Math.Ceiling(r.Bottom * k) - y));
     }
 
-    static bool Fit(BitmapSource src, ref Int32Rect r)
+    public static bool Fit(BitmapSource src, ref Int32Rect r)
     {
         int x0 = Math.Clamp(r.X, 0, src.PixelWidth), y0 = Math.Clamp(r.Y, 0, src.PixelHeight);
         int x1 = Math.Clamp(r.X + r.Width, 0, src.PixelWidth), y1 = Math.Clamp(r.Y + r.Height, 0, src.PixelHeight);
@@ -704,39 +1155,17 @@ internal sealed class Annotator
 
     // ------------------------------------------------------------------ toolbar
 
-    /// <summary>Adds the tool, colour, thickness and undo buttons to a toolbar row (a wrap panel, so nothing is ever cut off).</summary>
+    /// <summary>Adds the tool, color, thickness and undo buttons to a toolbar row (a wrap panel, so nothing is ever cut off).</summary>
     public void AddTools(Panel row)
     {
         var tools = new StackPanel { Orientation = Orientation.Horizontal };
-        void Add(DrawTool t, string icon, string tip)
-        {
-            var b = Kit.IconButton(icon, tip, () => SetTool(t, false));
-            toolButtons[t] = b;
-            tools.Children.Add(b);
-        }
-        Add(DrawTool.Select, Icons.Select, "Select and move: drag any drawing to move it, double-click text to change it (V)");
-        Add(DrawTool.Pen, Icons.Pen, "Pen (P)");
-        Add(DrawTool.Highlighter, Icons.Highlighter, "Highlighter (H)");
-        Add(DrawTool.Line, Icons.Line, "Line (L)");
-        Add(DrawTool.Arrow, Icons.Arrow, "Arrow (A)");
-        Add(DrawTool.Rectangle, Icons.Rectangle, "Rectangle (R)");
-        Add(DrawTool.Ellipse, Icons.Ellipse, "Ellipse (O)");
-        Add(DrawTool.Text, Icons.Text, "Text: click where it goes, or click a text to change it; drag a text to move it (T)");
-        if (Pixelate != null) Add(DrawTool.Pixelate, Icons.Pixelate, "Pixelate: drag over anything private (X)");
-        if (Crop != null) Add(DrawTool.Cutout, Icons.Cutout, "Copy a part: drag round part of the picture, then drag the copy where you want it (M)");
-        Add(DrawTool.Eraser, Icons.Eraser, "Eraser: click or drag over a drawing to remove it (E)");
+        AddToolButtons(tools);
         row.Children.Add(tools);
         row.Children.Add(Kit.Separator());
-
-        swatchPanel = new StackPanel { Orientation = Orientation.Horizontal };
-        BuildSwatches();
-        row.Children.Add(swatchPanel);
+        row.Children.Add(ColorButtons());
         row.Children.Add(Kit.Separator());
-
-        sizeDot = new Ellipse { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         var edit = new StackPanel { Orientation = Orientation.Horizontal };
-        edit.Children.Add(Kit.Button(sizeDot, "Thickness, or text size for text: click for bigger, right-click for smaller ([ and ])",
-            () => SizeStep(1, true), () => SizeStep(-1)));
+        edit.Children.Add(SizeButton());
         edit.Children.Add(Kit.Separator());
         edit.Children.Add(Kit.IconButton(Icons.Undo, "Undo (Ctrl+Z)", Undo));
         edit.Children.Add(Kit.IconButton(Icons.Redo, "Redo (Ctrl+Y)", Redo));
@@ -745,20 +1174,106 @@ internal sealed class Annotator
         RefreshUi();
     }
 
+    /// <summary>
+    /// The drawing tools as buttons. <paramref name="vertical"/>: a tool strip down the side of an editor, with a line
+    /// between the groups (select; pens; lines and shapes; text; picture tools; eraser).
+    /// </summary>
+    public void AddToolButtons(Panel into, bool vertical = false)
+    {
+        listSide = vertical ? PlacementMode.Right : PlacementMode.Bottom;
+        void Add(DrawTool t, string icon, string tip, Action<Border>? click = null)
+        {
+            Border b = null!;
+            b = Kit.IconButton(icon, tip, () => { if (click != null) click(b); else SetTool(t, false); });
+            if (vertical) b.Margin = new Thickness(0, 1, 0, 1);
+            toolButtons[t] = b;
+            into.Children.Add(b);
+        }
+        void Group() { if (vertical) into.Children.Add(Kit.LineAcross()); }
+        Add(DrawTool.Select, Icons.Select, "Select and move: drag any drawing to move it, double-click text to change it (V)");
+        Group();
+        Add(DrawTool.Pen, Icons.Pen, "Pen (P)");
+        Add(DrawTool.Highlighter, Icons.Highlighter, "Highlighter (H)");
+        Group();
+        Add(DrawTool.Line, Icons.Line, "Line (L)");
+        Add(DrawTool.Arrow, Icons.Arrow, "Arrow (A)");
+        Add(DrawTool.Rectangle, Icons.Rectangle, "Rectangle (R)");
+        Add(DrawTool.Ellipse, Icons.Ellipse, "Ellipse (O)");
+        Group();
+        Add(DrawTool.Text, Icons.Text, "Text: click where it goes (or drag a box for it), or click a text to change it; drag a text to move it (T)");
+        Add(DrawTool.Bubble, Icons.Bubble, "Speech bubble: drag a box for it, then type; drag the yellow point to aim the tail (B)");
+        Add(DrawTool.Counter, Icons.Counter, "Counter: click to place 1, then 2, 3… (N)");
+        Add(DrawTool.Emoji, Icons.Emoji, "Emoji, symbols and rubber stamps: choose one, then click where it goes (J)", b => EmojiMenu(b, PickEmoji));
+        if (Pixelate != null || Crop != null || CropPicture != null) Group();
+        if (Pixelate != null) Add(DrawTool.Pixelate, Icons.Pixelate, "Pixelate: drag over anything private (X)");
+        if (Crop != null) Add(DrawTool.Cutout, Icons.Cutout, "Copy a part: drag around part of the picture, then drag the copy where you want it (M)");
+        if (CropPicture != null) Add(DrawTool.Crop, Icons.Crop, "Crop: drag over the part to keep, then press Enter (C)");
+        Group();
+        Add(DrawTool.Eraser, Icons.Eraser, "Eraser: click or drag over a drawing to remove it (E)");
+        RefreshUi();
+    }
+
+    /// <summary>The color dots, your own colors and the button that adds one.</summary>
+    public UIElement ColorButtons()
+    {
+        swatchPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        BuildSwatches();
+        return swatchPanel;
+    }
+
+    /// <summary>The thickness (or text size) button: a line in the color, thicker for thicker lines. Click: a list to choose from.</summary>
+    public Border SizeButton()
+    {
+        sizeLine = new Rectangle { Width = 22, Stroke = Kit.EdgeBrush, StrokeThickness = 0.8, VerticalAlignment = VerticalAlignment.Center };
+        Border b = null!;
+        b = Kit.Button(Kit.Row(sizeLine, Kit.Chevron()), "Thickness, or the text size for text: click to choose ([ and ] change it too)", () => SizeList(b));
+        UpdateSizeLine();
+        return b;
+    }
+
+    /// <summary>The options for the tool, or for the selected drawing (filled in as they change).</summary>
+    public UIElement OptionsRow()
+    {
+        options = new WrapPanel { MinHeight = 32, VerticalAlignment = VerticalAlignment.Center };
+        BuildOptions();
+        return options;
+    }
+
     /// <summary>The toolbar's rows: the host's row, then a row of options for the tool or the selected drawing.</summary>
     public UIElement WithOptions(Panel row)
     {
-        options = new WrapPanel { MinHeight = 32 };
         var line = new Border
         {
             BorderBrush = Kit.EdgeBrush, BorderThickness = new Thickness(0, 1, 0, 0), Margin = new Thickness(2, 4, 2, 0),
-            Padding = new Thickness(0, 4, 0, 0), Child = options,
+            Padding = new Thickness(0, 4, 0, 0), Child = OptionsRow(),
         };
         var stack = new StackPanel();
         stack.Children.Add(row);
         stack.Children.Add(line);
-        BuildOptions();
         return stack;
+    }
+
+    /// <summary>A drawing is selected (Edit › Delete has something to delete).</summary>
+    public bool HasSelection => selected != null;
+
+    /// <summary>The tools this editor has (pixelate, copy a part and crop need a picture under the drawing).</summary>
+    public bool HasTool(DrawTool t) => t switch
+    {
+        DrawTool.Pixelate => Pixelate != null,
+        DrawTool.Cutout => Crop != null,
+        DrawTool.Crop => CropPicture != null,
+        _ => true,
+    };
+
+    bool IsHidden(Color c) => O.HiddenColors.Any(h => string.Equals(h, Hex6(c), StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The colors on the bar, in order: the standard ones that weren't taken off it, then your own.</summary>
+    List<Color> BarColors()
+    {
+        var list = Palette.Where(c => !IsHidden(c)).ToList();
+        foreach (var hex in O.CustomColors)
+            if (ParseOptional(hex) is Color c && !list.Contains(c)) list.Add(c);
+        return list;
     }
 
     void BuildSwatches()
@@ -766,17 +1281,37 @@ internal sealed class Annotator
         if (swatchPanel == null) return;
         swatchPanel.Children.Clear();
         swatches.Clear();
-        for (int i = 0; i < Palette.Length; i++) AddSwatch(Palette[i], $"{PaletteNames[i]} ({i + 1})", null);
+        int n = 0;
+        string Key() => ++n <= 9 ? $" ({n})" : "";
+        for (int i = 0; i < Palette.Length; i++)
+        {
+            var c = Palette[i];
+            if (!IsHidden(c)) AddSwatch(c, $"{PaletteNames[i]}{Key()}  ·  right-click to take it off the bar", () => HideColor(c));
+        }
         foreach (var hex in O.CustomColors.ToList())
-            if (ParseOptional(hex) is Color c)
-                AddSwatch(c, $"Your colour {Hex6(c)} (right-click to take it off the bar)", () => RemoveCustom(hex));
+            if (ParseOptional(hex) is Color c && !swatches.Any(s => s.c == c))
+                AddSwatch(c, $"Your color {Hex6(c)}{Key()}  ·  right-click to take it off the bar", () => RemoveCustom(hex));
         Border plus = null!;
-        plus = Kit.IconButton(Icons.CustomColor, "Choose your own colour and keep it on the bar", () => OpenPicker(plus));
+        bool hidden = O.HiddenColors.Count > 0;
+        plus = Kit.IconButton(Icons.CustomColor, "Choose your own color and keep it on the bar" + (hidden ? "  ·  right-click to put back the standard colors" : ""),
+            () => OpenPicker(plus));
+        if (hidden)
+        {
+            // Opened when the button comes up: a list opened on the press would close again as it is let go.
+            plus.PreviewMouseRightButtonDown += (_, e) => e.Handled = true;
+            plus.PreviewMouseRightButtonUp += (_, e) =>
+            {
+                e.Handled = true;
+                var menu = new StackPanel { MinWidth = 210 };
+                menu.Children.Add(Kit.MenuItem(Kit.Label("Put back the standard colors", 14), false, () => { ClosePopup(); RestoreColors(); }));
+                ShowPopup(plus, menu);
+            };
+        }
         swatchPanel.Children.Add(plus);
         RefreshSwatches();
     }
 
-    void AddSwatch(Color c, string tip, Action? remove)
+    void AddSwatch(Color c, string tip, Action remove)
     {
         var sw = new Border
         {
@@ -786,11 +1321,18 @@ internal sealed class Annotator
         };
         sw.MouseLeftButtonDown += (_, e) => e.Handled = true;
         sw.MouseLeftButtonUp += (_, e) => { e.Handled = true; SetColor(c, false); };
-        if (remove != null)
+        // Right-click offers to take it off the bar; nothing goes until that is clicked.
+        sw.PreviewMouseRightButtonDown += (_, e) => e.Handled = true;
+        sw.PreviewMouseRightButtonUp += (_, e) =>
         {
-            sw.PreviewMouseRightButtonDown += (_, e) => e.Handled = true;
-            sw.PreviewMouseRightButtonUp += (_, e) => { e.Handled = true; remove(); };
-        }
+            e.Handled = true;
+            var menu = new StackPanel { MinWidth = 210 };
+            menu.Children.Add(Kit.MenuItem(Kit.Row(Kit.Swatch(c, 16), Kit.Label("  Use this color", 14)), false, () => { ClosePopup(); SetColor(c, false); }));
+            menu.Children.Add(Kit.MenuItem(Kit.Label("Take it off the bar", 14), false, () => { ClosePopup(); remove(); }));
+            if (O.HiddenColors.Count > 0)
+                menu.Children.Add(Kit.MenuItem(Kit.Label("Put back the standard colors", 14), false, () => { ClosePopup(); RestoreColors(); }));
+            ShowPopup(sw, menu);
+        };
         swatches.Add((sw, c));
         swatchPanel!.Children.Add(sw);
     }
@@ -808,7 +1350,21 @@ internal sealed class Annotator
     {
         O.CustomColors.Remove(hex);
         BuildSwatches();
-        Message?.Invoke("Colour taken off the bar", 1);
+        Message?.Invoke("Color taken off the bar", 1);
+    }
+
+    void HideColor(Color c)
+    {
+        if (!IsHidden(c)) O.HiddenColors.Add(Hex6(c));
+        BuildSwatches();
+        Message?.Invoke("Color taken off the bar  ·  right-click + to put the standard colors back", 2.2);
+    }
+
+    void RestoreColors()
+    {
+        O.HiddenColors.Clear();
+        BuildSwatches();
+        Message?.Invoke("The standard colors are back on the bar", 1.4);
     }
 
     Mark? Current => (Mark?)editing ?? selected;
@@ -818,7 +1374,7 @@ internal sealed class Annotator
     {
         foreach (var kv in toolButtons) Kit.SetSelected(kv.Value, kv.Key == Tool);
         RefreshSwatches();
-        UpdateSizeDot();
+        UpdateSizeLine();
         BuildOptions();
     }
 
@@ -828,13 +1384,42 @@ internal sealed class Annotator
         foreach (var (b, col) in swatches) b.BorderBrush = col == c ? Brushes.White : Kit.EdgeBrush;
     }
 
-    void UpdateSizeDot()
+    void UpdateSizeLine()
     {
-        if (sizeDot == null) return;
+        if (sizeLine == null) return;
         var m = Current;
-        double s = m is ShapeMark or CutMark ? m.Look.Width / m.Look.Unit : Size;
-        sizeDot.Width = sizeDot.Height = Math.Clamp(s, 2, 20);
-        sizeDot.Fill = new SolidColorBrush(ActiveColor);
+        double s = m is ShapeMark or CutMark or CounterMark ? m.Look.Width / m.Look.Unit : Size;
+        double h = Math.Clamp(Math.Sqrt(s) * 2.4, 2.5, 12);       // 2 … 26 all look different on a 32-pixel button
+        sizeLine.Height = h;
+        sizeLine.RadiusX = sizeLine.RadiusY = h / 2;
+        sizeLine.Fill = new SolidColorBrush(ActiveColor);
+    }
+
+    /// <summary>The thickness button's list: lines from thin to thick (text sizes for text).</summary>
+    void SizeList(FrameworkElement target)
+    {
+        var m = Current;
+        if (m is TextMark || (m == null && Tool is DrawTool.Text or DrawTool.Bubble))
+        {
+            SizeMenu(target, m is TextMark tm ? Points(tm.Look) : O.TextPoints);
+            return;
+        }
+        double cur = m is ShapeMark or CutMark or CounterMark ? m.Look.Width / m.Look.Unit : Size;
+        var c = ActiveColor;
+        Brush ink = c.R * 0.3 + c.G * 0.59 + c.B * 0.11 < 70 ? new SolidColorBrush(Color.FromRgb(0xE0, 0xE0, 0xE0)) : new SolidColorBrush(c);
+        var list = new StackPanel { MinWidth = 170 };
+        foreach (var s in Sizes)
+        {
+            double v = s;
+            var line = new Rectangle { Width = 96, Height = v, RadiusX = v / 2, RadiusY = v / 2, Fill = ink, VerticalAlignment = VerticalAlignment.Center };
+            var label = Kit.Label($"{v:0} px", 13);
+            label.Foreground = Kit.DimText;
+            label.Margin = new Thickness(14, 0, 0, 0);
+            var item = Kit.MenuItem(Kit.Row(line, label), Math.Abs(v - cur) < 0.01, () => { ClosePopup(); SetSize(v); });
+            item.Height = Math.Max(32, v + 14);
+            list.Children.Add(item);
+        }
+        ShowPopup(target, list);
     }
 
     // ------------------------------------------------------------------ the options row
@@ -845,32 +1430,43 @@ internal sealed class Annotator
         if (row == null) return;
         row.Children.Clear();
         var m = Current;
-        if (m == null && Tool == DrawTool.Select)
+        if (Tool == DrawTool.Crop && m == null)
         {
-            row.Children.Add(Kit.Hint("Click a drawing to select it, then drag it to move it. Double-click a text to change it."));
+            CropOptions();
             return;
         }
-        if (m != null && m != editing) row.Children.Add(Caption(KindName(m.Kind)));
+        if (m == null && Tool == DrawTool.Select)
+        {
+            row.Children.Add(Kit.Hint("Drag a drawing to move it, or its grab points to resize it; the blue dots beyond the corners of an emoji or text rotate it. Double-click a text to change it."));
+            return;
+        }
+        if (m != null && m != editing) row.Children.Add(Caption(m is EmojiMark sm && EmojiArt.IsStamp(sm.Emoji) ? "Stamp" : KindName(m.Kind)));
         switch (m?.Kind ?? Tool)
         {
             case DrawTool.Pen:
                 FillOption(m, true);
-                row.Children.Add(Kit.Hint("A fill colours the inside of the shape you draw"));
+                row.Children.Add(Kit.Hint(m != null ? "Drag the grab points to stretch it" : "A fill colors the inside of the shape you draw"));
                 break;
             case DrawTool.Rectangle:
             case DrawTool.Ellipse:
                 FillOption(m, false);
-                row.Children.Add(Kit.Hint("Hold Shift for a square or circle"));
+                row.Children.Add(Kit.Hint(m != null ? "Drag the grab points to resize it" : "Hold Shift for a square or circle"));
                 break;
             case DrawTool.Highlighter:
                 OpacityOption(m);
                 break;
             case DrawTool.Line:
             case DrawTool.Arrow:
-                row.Children.Add(Kit.Hint("Hold Shift for straight lines in 45° steps"));
+                row.Children.Add(Kit.Hint(m != null ? "Drag either end to resize it or turn it; Shift keeps 45° steps" : "Hold Shift for straight lines in 45° steps"));
                 break;
             case DrawTool.Text:
+            case DrawTool.Bubble:
                 TextOptions(m as TextMark);
+                break;
+            case DrawTool.Counter:
+                row.Children.Add(Kit.Hint(m is CounterMark cm
+                    ? $"Number {cm.Number}: drag it to move it; the thickness button sets its size"
+                    : $"Click to place {NextNumber()}; each click places the next number. The thickness button sets the size."));
                 break;
             case DrawTool.Pixelate:
                 LevelOption(m);
@@ -881,12 +1477,170 @@ internal sealed class Annotator
             case DrawTool.Eraser:
                 row.Children.Add(Kit.Hint("Click or drag over drawings to remove them"));
                 break;
+            case DrawTool.Emoji:
+                EmojiOptions(m as EmojiMark);
+                break;
+        }
+        if (m is { CanRotate: true } && m.Angle != 0)
+        {
+            row.Children.Add(Kit.Separator());
+            var turned = m;
+            row.Children.Add(Kit.Chip($"Straighten ({Level(m.Angle):0}°)", "Rotate it back level", () => Straighten(turned)));
         }
         if (m != null && m != editing)
         {
             row.Children.Add(Kit.Separator());
             row.Children.Add(Kit.IconButton(Icons.Trash, "Delete this drawing (Delete)", DeleteSelected));
         }
+    }
+
+    // ------------------------------------------------------------------ emoji
+
+    static bool symbolsTab;              // the list opens on the tab and subject last used
+    static int symbolGroup;
+    const double Cell = 34, ListHeight = 430;
+
+    /// <summary>The emoji, symbols and rubber stamps to choose from, with the one in use marked. Two tabs: Emoji, and
+    /// Symbols with its subjects listed down the side.</summary>
+    void EmojiMenu(FrameworkElement target, Action<string> pick, string? current = null, PlacementMode? side = null)
+    {
+        current ??= O.Emoji;
+        int found = EmojiArt.SymbolGroupOf(current, symbolGroup);
+        bool inEmoji = EmojiArt.InEmojiTab(current);
+        if (symbolsTab ? found < 0 && inEmoji : !inEmoji && found >= 0) symbolsTab = !symbolsTab;
+        if (symbolsTab && found >= 0) symbolGroup = found;
+        void Pick(string e) { ClosePopup(); pick(e); }
+
+        var body = new Border();
+        Border emojiTab = null!, symbolTab = null!;
+        void Show()
+        {
+            Kit.SetSelected(emojiTab, !symbolsTab);
+            Kit.SetSelected(symbolTab, symbolsTab);
+            body.Child = symbolsTab ? SymbolPage(Pick, current) : Scroller(Cells(EmojiArt.Groups, Pick, current), 15 * Cell);
+        }
+        emojiTab = Kit.Chip("Emoji", "Faces, hands, marks and everyday things", () => { symbolsTab = false; Show(); });
+        symbolTab = Kit.Chip("Symbols", "Symbols and icons by subject, and rubber stamps", () => { symbolsTab = true; Show(); });
+        var tabs = Kit.Row(emojiTab, symbolTab);
+        tabs.Margin = new Thickness(0, 0, 0, 8);
+        var panel = new StackPanel();
+        panel.Children.Add(tabs);
+        panel.Children.Add(body);
+        Show();
+        ShowPopup(target, panel, side ?? listSide);
+    }
+
+    static ScrollViewer Scroller(UIElement content, double width) => new()
+    {
+        Content = content, Width = width + 22, Height = ListHeight, CanContentScroll = false,
+        VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+    };
+
+    /// <summary>Groups of emoji under their headings.</summary>
+    static StackPanel Cells(IEnumerable<(string Name, string Chars)> groups, Action<string> pick, string current)
+    {
+        var stack = new StackPanel();
+        foreach (var (name, chars) in groups)
+        {
+            var head = Kit.Hint(name);
+            head.Margin = new Thickness(4, stack.Children.Count == 0 ? 0 : 8, 0, 3);
+            stack.Children.Add(head);
+            var wrap = new WrapPanel();
+            foreach (var e in EmojiArt.Split(chars)) wrap.Children.Add(EmojiCell(e, pick, current));
+            stack.Children.Add(wrap);
+        }
+        return stack;
+    }
+
+    static Border EmojiCell(string em, Action<string> pick, string current)
+    {
+        var b = Kit.Button(new Image { Source = EmojiArt.Image(em), Width = 24, Height = 24, Stretch = Stretch.Uniform }, null, () => pick(em));
+        b.MinWidth = b.Width = Cell;
+        b.Height = Cell;
+        b.Margin = new Thickness(0);
+        b.Padding = new Thickness(0);
+        Kit.SetSelected(b, em == current);
+        return b;
+    }
+
+    /// <summary>The Symbols tab: the subjects down the left, the chosen subject's symbols (or the stamps) on the right.</summary>
+    static FrameworkElement SymbolPage(Action<string> pick, string current)
+    {
+        var names = EmojiArt.Symbols.Select(g => g.Name).Append(EmojiArt.StampsName).ToArray();
+        var list = new StackPanel { Width = 170 };
+        var right = new Border();
+        var rows = new Border[names.Length];
+        void ShowGroup(int i)
+        {
+            symbolGroup = Math.Clamp(i, 0, names.Length - 1);
+            for (int k = 0; k < rows.Length; k++) Kit.SetSelected(rows[k], k == symbolGroup);
+            if (symbolGroup < EmojiArt.Symbols.Length)
+            {
+                right.Child = Scroller(Cells(new[] { EmojiArt.Symbols[symbolGroup] }, pick, current), 10 * Cell);
+                return;
+            }
+            var stack = new StackPanel();
+            var head = Kit.Hint(EmojiArt.StampsName);
+            head.Margin = new Thickness(4, 0, 0, 3);
+            stack.Children.Add(head);
+            var wrap = new WrapPanel();
+            foreach (var (text, _) in EmojiArt.Stamps)
+            {
+                string key = EmojiArt.Stamp(text);
+                var b = Kit.Button(new Image { Source = EmojiArt.Image(key), Height = 30, MaxWidth = 150, Stretch = Stretch.Uniform }, null, () => pick(key));
+                b.Width = 5 * Cell;
+                b.Height = 46;
+                b.Margin = new Thickness(0);
+                Kit.SetSelected(b, key == current);
+                wrap.Children.Add(b);
+            }
+            stack.Children.Add(wrap);
+            right.Child = Scroller(stack, 10 * Cell);
+        }
+        for (int i = 0; i < names.Length; i++)
+        {
+            int k = i;
+            rows[i] = Kit.MenuItem(Kit.Label(names[i], 13), false, () => ShowGroup(k));
+            rows[i].Height = 28;
+            list.Children.Add(rows[i]);
+        }
+        ShowGroup(symbolGroup);
+        var chosen = rows[symbolGroup];
+        chosen.Loaded += (_, _) => chosen.BringIntoView();
+        var side = new ScrollViewer
+        {
+            Content = list, Height = ListHeight, Margin = new Thickness(0, 0, 8, 0), CanContentScroll = false,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        };
+        var page = new DockPanel();
+        DockPanel.SetDock(side, Dock.Left);
+        page.Children.Add(side);
+        page.Children.Add(right);
+        return page;
+    }
+
+    void PickEmoji(string e)
+    {
+        O.Emoji = e;
+        SetTool(DrawTool.Emoji, false);
+        Message?.Invoke("Click where it goes", 1.2);
+    }
+
+    void EmojiOptions(EmojiMark? em)
+    {
+        string face = em?.Emoji ?? O.Emoji;
+        Border b = null!;
+        b = Kit.Button(Kit.Row(new Image { Source = EmojiArt.Image(face), Height = 22, MaxWidth = 96, Stretch = Stretch.Uniform }, Kit.Chevron()),
+            em != null ? "Change it for another emoji, symbol or stamp" : "Choose the emoji, symbol or stamp",
+            () => EmojiMenu(b, e =>
+            {
+                O.Emoji = e;
+                if (em != null && layer.Children.Contains(em.Visual)) Change(em, x => ((EmojiMark)x).SetEmoji(e));
+                RefreshUi();
+            }, face, PlacementMode.Bottom));
+        options!.Children.Add(b);
+        options.Children.Add(Kit.Hint(em != null ? "Drag it to move it, a corner to resize it, or a blue dot beyond a corner to rotate it (Shift: 15° steps)"
+            : "Click where it goes; then drag its corners to resize it, or the blue dots beyond them to rotate it"));
     }
 
     static TextBlock Caption(string text)
@@ -901,6 +1655,8 @@ internal sealed class Annotator
     {
         DrawTool.Select => "Select and move",
         DrawTool.Cutout => "Copy a part",
+        DrawTool.Bubble => "Speech bubble",
+        DrawTool.Emoji => "Emoji: click where it goes",
         _ => t.ToString(),
     };
 
@@ -910,8 +1666,37 @@ internal sealed class Annotator
         DrawTool.Highlighter => "Highlight",
         DrawTool.Pixelate => "Pixelated area",
         DrawTool.Cutout => "Copied part",
+        DrawTool.Bubble => "Speech bubble",
         _ => t.ToString(),
     };
+
+    void CropOptions()
+    {
+        var row = options!;
+        if (cropArea is not Rect r)
+        {
+            row.Children.Add(Kit.Hint("Drag over the part of the picture to keep"));
+            return;
+        }
+        row.Children.Add(Caption($"Keep {Math.Round(r.Width)} × {Math.Round(r.Height)}"));
+        var apply = Kit.Chip("Crop", "Cut the picture down to this part (Enter)", ApplyCrop, true);
+        row.Children.Add(apply);
+        row.Children.Add(Kit.Chip("Cancel", "Keep the whole picture (Esc)", CancelCrop));
+        row.Children.Add(Kit.Hint("Drag the grab points to adjust it, or drag inside to move it"));
+    }
+
+    /// <summary>The number the next counter gets: one more than the highest on the picture.</summary>
+    int NextNumber() => Math.Max(baked, Marks().OfType<CounterMark>().Select(c => c.Number).DefaultIfEmpty(0).Max()) + 1;
+
+    /// <summary>The highest counter made part of the picture (turning or resizing it), so counting carries on after it.</summary>
+    int baked;
+
+    /// <summary>A crop frame on whole pixels.</summary>
+    static Rect Snap(Rect r)
+    {
+        double l = Math.Floor(r.Left + 0.5), t = Math.Floor(r.Top + 0.5), rr = Math.Floor(r.Right + 0.5), b = Math.Floor(r.Bottom + 0.5);
+        return new Rect(l, t, Math.Max(0, rr - l), Math.Max(0, b - t));
+    }
 
     /// <summary>Applies an option to the drawing being changed (when it has that option) and keeps it for new drawings.</summary>
     void Option(Func<Mark, bool> applies, Action<Mark> onMark, Action keep)
@@ -926,7 +1711,7 @@ internal sealed class Annotator
     {
         Color? fill = m != null ? m.Look.Fill : ParseOptional(pen ? O.PenFill : O.ShapeFill);
         Border b = null!;
-        b = Kit.Button(Kit.Row(Kit.Label("Fill", 13), Kit.Swatch(fill), Kit.Chevron()), "Fill the inside with a colour", () =>
+        b = Kit.Button(Kit.Row(Kit.Label("Fill", 13), Kit.Swatch(fill), Kit.Chevron()), "Fill the inside with a color", () =>
             ColorMenu(b, fill, "No fill", c => Option(x => x is ShapeMark && x.Kind != DrawTool.Highlighter, x => x.Look.Fill = c,
                 () => { if (pen) O.PenFill = Hex(c); else O.ShapeFill = Hex(c); })));
         b.Padding = new Thickness(8, 0, 8, 0);
@@ -961,28 +1746,29 @@ internal sealed class Annotator
         {
             row.Children.Add(Caption("Shape"));
             row.Children.Add(Kit.Chip("Rectangle", "Copy a rectangle", () => { O.CutFreehand = false; RefreshUi(); }, !O.CutFreehand));
-            row.Children.Add(Kit.Chip("Freehand", "Draw round the part to copy", () => { O.CutFreehand = true; RefreshUi(); }, O.CutFreehand));
+            row.Children.Add(Kit.Chip("Freehand", "Draw around the part to copy", () => { O.CutFreehand = true; RefreshUi(); }, O.CutFreehand));
             row.Children.Add(Kit.Separator());
         }
         bool border = c?.Look.Border ?? O.CutBorder, shadow = c?.Look.Shadow ?? O.CutShadow;
-        row.Children.Add(Kit.Chip("Border", "A border in the drawing colour and thickness",
+        row.Children.Add(Kit.Chip("Border", "A border in the drawing color and thickness",
             () => Option(x => x is CutMark, x => x.Look.Border = !border, () => O.CutBorder = !border), border));
         row.Children.Add(Kit.Chip("Shadow", "A soft shadow under the copy",
             () => Option(x => x is CutMark, x => x.Look.Shadow = !shadow, () => O.CutShadow = !shadow), shadow));
         row.Children.Add(Kit.Hint(c == null
-            ? "Drag round part of the picture to copy it"
-            : "Drag the copy to move it; the colour and thickness buttons set its border"));
+            ? "Drag around part of the picture to copy it"
+            : "Drag the copy to move it; the color and thickness buttons set its border"));
     }
 
     void TextOptions(TextMark? t)
     {
         var row = options!;
         var L = t?.Look;
+        bool bubble = t?.IsBubble ?? Tool == DrawTool.Bubble;
         string font = L?.Font ?? O.Font;
-        double size = L != null ? L.FontSize / L.Unit : O.TextSize;
+        double size = L != null ? Points(L) : O.TextPoints;
         bool bold = L?.Bold ?? O.Bold, italic = L?.Italic ?? O.Italic, underline = L?.Underline ?? O.Underline;
         bool bullets = L?.Bullets ?? O.Bullets, numbers = L?.Numbers ?? O.Numbers, shadow = L?.Shadow ?? O.TextShadow;
-        Color? back = L != null ? L.Back : ParseOptional(O.TextBackground);
+        Color? back = L != null ? L.Back : ParseOptional(bubble ? O.BubbleFill : O.TextBackground);
 
         Border fontButton = null!;
         var fontName = new TextBlock
@@ -995,7 +1781,7 @@ internal sealed class Annotator
         row.Children.Add(fontButton);
 
         Border sizeButton = null!;
-        sizeButton = Kit.Button(Kit.Row(Kit.Label($"{size:0}", 13), Kit.Chevron()), "Text size ([ and ])", () => SizeMenu(sizeButton, size));
+        sizeButton = Kit.Button(Kit.Row(Kit.Label($"{size:0.#}", 13), Kit.Chevron()), "Text size in points ([ and ])", () => SizeMenu(sizeButton, size));
         sizeButton.Padding = new Thickness(8, 0, 8, 0);
         row.Children.Add(sizeButton);
         row.Children.Add(Kit.Separator());
@@ -1007,18 +1793,29 @@ internal sealed class Annotator
             () => SetTextFlag(TextFlag.Underline, !underline)));
         row.Children.Add(Kit.Chip("•  List", "Bullets: every line starts with a bullet", () => SetTextFlag(TextFlag.Bullets, !bullets), bullets));
         row.Children.Add(Kit.Chip("1.  List", "Numbering: the lines are numbered 1, 2, 3…", () => SetTextFlag(TextFlag.Numbers, !numbers), numbers));
-        row.Children.Add(Kit.Chip("Shadow", "A shadow behind the letters, so they stand out on any picture",
+        row.Children.Add(Kit.Chip("Shadow", bubble ? "A soft shadow under the bubble" : "A shadow behind the letters, so they stand out on any picture",
             () => SetTextFlag(TextFlag.Shadow, !shadow), shadow));
         row.Children.Add(Kit.Separator());
 
         Border backButton = null!;
-        backButton = Kit.Button(Kit.Row(Kit.Label("Background", 13), Kit.Swatch(back), Kit.Chevron()), "A coloured box behind the text", () =>
-            ColorMenu(backButton, back, "No background", c => Option(x => x is TextMark, x => x.Look.Back = c, () => O.TextBackground = Hex(c))));
+        backButton = Kit.Button(Kit.Row(Kit.Label(bubble ? "Fill" : "Background", 13), Kit.Swatch(back), Kit.Chevron()),
+            bubble ? "The color inside the bubble" : "A colored box behind the text", () =>
+            ColorMenu(backButton, back, bubble ? "No fill" : "No background", c => Option(x => x is TextMark tm && tm.IsBubble == bubble, x => x.Look.Back = c,
+                () => { if (bubble) O.BubbleFill = Hex(c); else O.TextBackground = Hex(c); })));
         backButton.Padding = new Thickness(8, 0, 8, 0);
         row.Children.Add(backButton);
         if (t == editing && t != null)
-            row.Children.Add(Kit.Hint("Enter: new line  ·  Esc, Ctrl+Enter or a click outside: done  ·  drag the edge to move it"));
+            row.Children.Add(Kit.Hint(bubble
+                ? "Enter: new line  ·  Esc or a click outside: done  ·  grab points resize it, the yellow one aims the tail"
+                : "Enter: new line  ·  Esc, Ctrl+Enter or a click outside: done  ·  drag the edge to move it, the grab points to resize it, the blue dots to rotate it"));
+        else if (t == null && Tool == DrawTool.Bubble)
+            row.Children.Add(Kit.Hint("Drag a box for the bubble (or click), then type"));
+        else if (t == null)
+            row.Children.Add(Kit.Hint("Click to type, or drag a box to type in"));
     }
+
+    /// <summary>A text's size in points.</summary>
+    static double Points(Look l) => l.FontSize / l.Unit / PxPerPt;
 
     static Border Toggle(TextBlock face, string tip, bool on, Action click)
     {
@@ -1130,17 +1927,19 @@ internal sealed class Annotator
         box.CaretIndex = pos + Math.Max(newPrefix, caretCol - oldPrefix + newPrefix);
     }
 
+    /// <summary>Sets the text size, in points.</summary>
     void SetTextSize(double v) =>
-        Option(x => x is TextMark, x => x.Look.FontSize = v * x.Look.Unit, () => O.TextSize = v);
+        Option(x => x is TextMark, x => x.Look.FontSize = v * PxPerPt * x.Look.Unit, () => O.TextPoints = v);
 
     // ------------------------------------------------------------------ drop-down lists
 
-    void ShowPopup(FrameworkElement target, UIElement content)
+    public void ShowPopup(FrameworkElement target, UIElement content, PlacementMode placement = PlacementMode.Bottom)
     {
         ClosePopup();
         var p = new Popup
         {
-            PlacementTarget = target, Placement = PlacementMode.Bottom, VerticalOffset = 6, StaysOpen = false, AllowsTransparency = true,
+            PlacementTarget = target, Placement = placement, StaysOpen = false, AllowsTransparency = true,
+            VerticalOffset = placement == PlacementMode.Bottom ? 6 : 0, HorizontalOffset = placement == PlacementMode.Right ? 6 : 0,
             Child = new Border
             {
                 Background = Kit.MenuBrush, BorderBrush = Kit.EdgeBrush, BorderThickness = new Thickness(1),
@@ -1148,11 +1947,12 @@ internal sealed class Annotator
             },
         };
         p.Closed += (_, _) => { if (popup == p) popup = null; RefocusEditor(); };
+        p.PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) { e.Handled = true; ClosePopup(); } };
         popup = p;
         p.IsOpen = true;
     }
 
-    void ClosePopup()
+    public void ClosePopup()
     {
         if (popup is not Popup p) return;
         popup = null;
@@ -1169,7 +1969,7 @@ internal sealed class Annotator
     IEnumerable<Color> AllColors() =>
         Palette.Concat(O.CustomColors.Select(ParseOptional).OfType<Color>()).Distinct();
 
-    /// <summary>A list of colours (or none) and opacities, for fills and text backgrounds.</summary>
+    /// <summary>A list of colors (or none) and opacities, for fills and text backgrounds.</summary>
     void ColorMenu(FrameworkElement target, Color? current, string noneLabel, Action<Color?> pick)
     {
         double alpha = current is Color cur ? cur.A / 255.0 : 1;
@@ -1253,12 +2053,12 @@ internal sealed class Annotator
         foreach (var s in TextSizes)
         {
             double v = s;
-            list.Children.Add(Kit.MenuItem(Kit.Label($"{v:0}", 14), Math.Abs(v - current) < 0.5, () => { ClosePopup(); SetTextSize(v); }));
+            list.Children.Add(Kit.MenuItem(Kit.Label($"{v:0}", 14), Math.Abs(v - current) < 0.25, () => { ClosePopup(); SetTextSize(v); }));
         }
         ShowPopup(target, new ScrollViewer { Content = list, MaxHeight = 400, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
     }
 
-    /// <summary>Pick any colour (a saturation/brightness square, a hue strip and a hex box), use it, or keep it on the bar.</summary>
+    /// <summary>Pick any color (a saturation/brightness square, a hue strip and a hex box), use it, or keep it on the bar.</summary>
     void OpenPicker(FrameworkElement target)
     {
         const double W = 230, H = 150;
@@ -1288,7 +2088,7 @@ internal sealed class Annotator
         {
             Style = TextMark.PlainStyle, Template = TextMark.PlainTemplate, Width = 80, Foreground = Brushes.White, CaretBrush = Brushes.White,
             FontFamily = new FontFamily("Consolas"), FontSize = 14, Background = Brushes.Transparent, BorderThickness = new Thickness(0),
-            VerticalAlignment = VerticalAlignment.Center, MaxLength = 7, ToolTip = "Type a colour code, such as #1E88E5",
+            VerticalAlignment = VerticalAlignment.Center, MaxLength = 7, ToolTip = "Type a color code, such as #1E88E5",
         };
         var hexBox = new Border
         {
@@ -1323,8 +2123,8 @@ internal sealed class Annotator
             Update();
             typing = false;
         };
-        var use = Kit.Chip("Use", "Draw with this colour", () => { ClosePopup(); SetColor(Now()); });
-        var keep = Kit.Chip("Add to the bar", "Keep this colour on the toolbar (right-click it there to take it off)", () =>
+        var use = Kit.Chip("Use", "Draw with this color", () => { ClosePopup(); SetColor(Now()); });
+        var keep = Kit.Chip("Add to the bar", "Keep this color on the toolbar (right-click it there to remove it)", () =>
         {
             var c = Now();
             ClosePopup();
@@ -1376,7 +2176,7 @@ internal sealed class Annotator
 
     // ------------------------------------------------------------------ keys
 
-    /// <summary>Tool, colour, size, undo and delete keys. Returns true when the key was used.</summary>
+    /// <summary>Tool, color, size, undo and delete keys. Returns true when the key was used.</summary>
     public bool HandleKey(Key key, ModifierKeys mods)
     {
         if (IsTyping) return false;
@@ -1394,37 +2194,49 @@ internal sealed class Annotator
                 return true;
             case Key.OemOpenBrackets: SizeStep(-1); return true;
             case Key.OemCloseBrackets: SizeStep(1); return true;
-            case >= Key.D1 and <= Key.D8 when !ctrl: SetColor(Palette[key - Key.D1]); return true;
-            case >= Key.NumPad1 and <= Key.NumPad8 when !ctrl: SetColor(Palette[key - Key.NumPad1]); return true;
+            case >= Key.D1 and <= Key.D9 when !ctrl: BarColor(key - Key.D1); return true;
+            case >= Key.NumPad1 and <= Key.NumPad9 when !ctrl: BarColor(key - Key.NumPad1); return true;
+            case Key.Enter or Key.Return when !ctrl && cropArea != null: ApplyCrop(); return true;
         }
         if (ctrl) return false;
         DrawTool? t = key switch
         {
             Key.V => DrawTool.Select, Key.P => DrawTool.Pen, Key.H => DrawTool.Highlighter, Key.L => DrawTool.Line,
             Key.A => DrawTool.Arrow, Key.R => DrawTool.Rectangle, Key.O => DrawTool.Ellipse, Key.T => DrawTool.Text,
-            Key.E => DrawTool.Eraser, Key.X when Pixelate != null => DrawTool.Pixelate, Key.M when Crop != null => DrawTool.Cutout, _ => null,
+            Key.B => DrawTool.Bubble, Key.N => DrawTool.Counter, Key.J => DrawTool.Emoji,
+            Key.E => DrawTool.Eraser, Key.X when Pixelate != null => DrawTool.Pixelate, Key.M when Crop != null => DrawTool.Cutout,
+            Key.C when CropPicture != null => DrawTool.Crop, _ => null,
         };
         if (t == null) return false;
         SetTool(t.Value);
         return true;
     }
 
-    /// <summary>Esc: closes a list, finishes the text or drops the selection. False when there was nothing to do.</summary>
+    /// <summary>The 1 … 9 keys: the colors in the order they are on the bar.</summary>
+    void BarColor(int i)
+    {
+        var list = BarColors();
+        if (i < list.Count) SetColor(list[i]);
+    }
+
+    /// <summary>Esc: closes a list, finishes the text, cancels a crop or drops the selection. False when there was nothing to do.</summary>
     public bool Escape()
     {
         if (MenuOpen) { ClosePopup(); return true; }
         if (editing != null) { EndEdit(); return true; }
+        if (cropArea != null) { CancelCrop(); return true; }
         if (selected != null) { Select(null); return true; }
         return false;
     }
 
-    // ------------------------------------------------------------------ tools, colours, sizes
+    // ------------------------------------------------------------------ tools, colors, sizes
 
     public void SetTool(DrawTool t, bool announce = true)
     {
         ClosePopup();
         EndEdit();
-        if ((t == DrawTool.Pixelate && Pixelate == null) || (t == DrawTool.Cutout && Crop == null)) t = DrawTool.Pen;
+        if ((t == DrawTool.Pixelate && Pixelate == null) || (t == DrawTool.Cutout && Crop == null) || (t == DrawTool.Crop && CropPicture == null)) t = DrawTool.Pen;
+        if (t != DrawTool.Crop) ClearCrop();
         Tool = t;
         if (t != DrawTool.Select) Select(null, false);
         Surface.Cursor = t switch { DrawTool.Text => Cursors.IBeam, DrawTool.Select => Cursors.Arrow, _ => Cursors.Cross };
@@ -1434,7 +2246,8 @@ internal sealed class Annotator
 
     public void SetColor(Color c, bool announce = true)
     {
-        if (Current is Mark m && m.Kind != DrawTool.Pixelate) Change(m, x => x.Look.Color = c);
+        if (Current is PixelMark or EmojiMark) Select(null, false);       // it has no color: the color is for what comes next
+        if (Current is Mark m) Change(m, x => x.Look.Color = c);
         Color = c;
         if ((Tool is DrawTool.Eraser or DrawTool.Pixelate) && Current == null) SetTool(DrawTool.Pen, false);
         RefreshUi();
@@ -1451,21 +2264,27 @@ internal sealed class Annotator
     void SizeStep(int dir, bool wrap)
     {
         var m = Current;
-        bool text = m is TextMark || (m == null && Tool == DrawTool.Text);
+        bool text = m is TextMark || (m == null && Tool is DrawTool.Text or DrawTool.Bubble);
         var list = text ? TextSizes : Sizes;
-        double cur = m is TextMark tm ? tm.Look.FontSize / tm.Look.Unit
-            : m is ShapeMark or CutMark ? m.Look.Width / m.Look.Unit
-            : text ? O.TextSize : Size;
+        double cur = m is TextMark tm ? Points(tm.Look)
+            : m is ShapeMark or CutMark or CounterMark ? m.Look.Width / m.Look.Unit
+            : text ? O.TextPoints : Size;
         int i = Array.FindIndex(list, s => s >= cur - 0.01);
         if (i < 0) i = list.Length - 1;
         double v = list[wrap && dir > 0 && i >= list.Length - 1 ? 0 : Math.Clamp(i + dir, 0, list.Length - 1)];
         if (text)
         {
             SetTextSize(v);
-            Message?.Invoke($"Text size {v:0}", 0.9);
+            Message?.Invoke($"Text size {v:0} pt", 0.9);
             return;
         }
-        if (m is ShapeMark or CutMark) Change(m, x => x.Look.Width = v * x.Look.Unit);
+        SetSize(v);
+    }
+
+    void SetSize(double v)
+    {
+        var m = Current;
+        if (m is ShapeMark or CutMark or CounterMark) Change(m, x => x.Look.Width = v * x.Look.Unit);
         Size = v;
         RefreshUi();
         Message?.Invoke($"Thickness {v:0}", 0.9);
@@ -1487,8 +2306,11 @@ internal sealed class Annotator
             case DrawTool.Pixelate: l.Level = O.PixelLevel; break;
             case DrawTool.Cutout: l.Border = O.CutBorder; l.Shadow = O.CutShadow; break;
             case DrawTool.Text:
-                l.Font = O.Font; l.FontSize = O.TextSize * u; l.Bold = O.Bold; l.Italic = O.Italic; l.Underline = O.Underline;
-                l.Bullets = O.Bullets; l.Numbers = O.Numbers && !O.Bullets; l.Shadow = O.TextShadow; l.Back = ParseOptional(O.TextBackground);
+            case DrawTool.Bubble:
+                l.Font = O.Font; l.FontSize = O.TextPoints * PxPerPt * u; l.Bold = O.Bold; l.Italic = O.Italic; l.Underline = O.Underline;
+                l.Bullets = O.Bullets; l.Numbers = O.Numbers && !O.Bullets; l.Shadow = O.TextShadow;
+                l.Back = ParseOptional(t == DrawTool.Bubble ? O.BubbleFill : O.TextBackground);
+                if (t == DrawTool.Bubble) l.Width = Math.Clamp(Size, 1.5, 4) * u;      // the bubble's outline
                 break;
         }
         return l;
@@ -1513,15 +2335,21 @@ internal sealed class Annotator
 
     void UpdateSelBox()
     {
+        UpdateCrop();
+        UpdateGrips();
         var m = Current;
-        var b = m != null && layer.Children.Contains(m.Visual) ? m.Bounds : Rect.Empty;
+        bool shown = m != null && layer.Children.Contains(m.Visual);
+        // Lines and arrows show only their two grab points; other drawings a frame (on the box their grab points sit on).
+        var b = !shown || m!.Ends != null ? Rect.Empty : m.Frame ?? m.Bounds;
         if (b.IsEmpty)
         {
             selOuter.Visibility = selInner.Visibility = Visibility.Collapsed;
             return;
         }
         double z = Z;
-        b.Inflate(3 / z, 3 / z);
+        if (m!.Frame == null) b.Inflate(3 / z, 3 / z);
+        var pivot = m.Pivot;
+        Transform turned = m.Frame != null && m.Angle != 0 ? new RotateTransform(m.Angle, pivot.X - b.X, pivot.Y - b.Y) : Transform.Identity;
         foreach (var (r, w) in new[] { (selOuter, 3.0), (selInner, 1.5) })
         {
             Canvas.SetLeft(r, b.X);
@@ -1529,12 +2357,372 @@ internal sealed class Annotator
             r.Width = b.Width;
             r.Height = b.Height;
             r.StrokeThickness = w / z;
+            r.RenderTransform = turned;
             r.Visibility = Visibility.Visible;
         }
         selZoom = z;
     }
 
-    void DeleteSelected()
+    // ------------------------------------------------------------------ grab points
+
+    /// <summary>The grab points to show: around the crop frame, or around the selected drawing (or the text being typed).</summary>
+    List<(Grip g, Point at)> Grips()
+    {
+        var list = new List<(Grip, Point)>();
+        void Around(Rect b)
+        {
+            list.Add((Grip.TopLeft, b.TopLeft)); list.Add((Grip.Top, new Point(b.X + b.Width / 2, b.Y)));
+            list.Add((Grip.TopRight, b.TopRight)); list.Add((Grip.Right, new Point(b.Right, b.Y + b.Height / 2)));
+            list.Add((Grip.BottomRight, b.BottomRight)); list.Add((Grip.Bottom, new Point(b.X + b.Width / 2, b.Bottom)));
+            list.Add((Grip.BottomLeft, b.BottomLeft)); list.Add((Grip.Left, new Point(b.X, b.Y + b.Height / 2)));
+        }
+        if (cropArea is Rect c) { Around(c); return list; }
+        var m = Current;
+        if (m == null || !layer.Children.Contains(m.Visual)) return list;
+        if (m.Ends is Point[] e) { list.Add((Grip.Start, e[0])); list.Add((Grip.End, e[1])); return list; }
+        if (m.Frame is Rect b)
+        {
+            int first = list.Count;
+            Around(b);
+            if (m.Angle != 0) for (int i = first; i < list.Count; i++) list[i] = (list[i].Item1, m.ToWorld(list[i].Item2));
+            if (m.CanRotate)
+            {
+                double d = 18 / Z * Math.Sqrt(0.5);     // 18 screen pixels out from each corner, on the diagonal
+                foreach (var (x, y, sx, sy) in new[] { (b.Left, b.Top, -1, -1), (b.Right, b.Top, 1, -1), (b.Right, b.Bottom, 1, 1), (b.Left, b.Bottom, -1, 1) })
+                    list.Add((Grip.Turn, m.ToWorld(new Point(x + sx * d, y + sy * d))));
+            }
+        }
+        if (m.Tail is Point t) list.Add((Grip.Tail, t));
+        return list;
+    }
+
+    void UpdateGrips()
+    {
+        foreach (var v in gripVisuals) overlay.Children.Remove(v);
+        gripVisuals.Clear();
+        double z = Z, s = 9 / z;
+        foreach (var (g, at) in Grips())
+        {
+            Shape v = g is Grip.Start or Grip.End or Grip.Tail or Grip.Turn
+                ? new Ellipse { Width = s * 1.2, Height = s * 1.2 }
+                : new Rectangle { Width = s, Height = s };
+            v.Fill = g == Grip.Tail ? new SolidColorBrush(Color.FromRgb(0xFD, 0xD8, 0x35)) : g == Grip.Turn ? TurnGripBrush : Brushes.White;
+            v.Stroke = g == Grip.Turn ? Brushes.White : new SolidColorBrush(Color.FromRgb(0x1F, 0x1F, 0x24));
+            v.StrokeThickness = 1.2 / z;
+            if (g != Grip.Turn && Current is { Angle: not 0 } cur && cropArea == null)
+                v.RenderTransform = new RotateTransform(cur.Angle, v.Width / 2, v.Height / 2);   // square grab points turn with it
+            Canvas.SetLeft(v, at.X - v.Width / 2);
+            Canvas.SetTop(v, at.Y - v.Height / 2);
+            overlay.Children.Add(v);
+            gripVisuals.Add(v);
+        }
+    }
+
+    Grip? GripAt(Point p)
+    {
+        Grip? best = null;
+        double bestD = editing != null ? 6 : 8;     // screen pixels (less while typing, so clicks near the text still place the caret)
+        foreach (var (g, at) in Grips())
+        {
+            double d = (p - at).Length * Z;
+            if (d <= bestD + (g == Grip.Tail ? 1 : g == Grip.Turn ? 2 : 0)) { best = g; bestD = d; }
+        }
+        return best;
+    }
+
+    /// <summary>The cursor over a grab point: the resize arrow nearest its direction (a rotated drawing's arrows turn
+    /// with it), or a round arrow over the points that rotate.</summary>
+    Cursor GripCursor(Grip g)
+    {
+        if (g == Grip.Turn) return rotateCursor.Value;
+        double a = g switch
+        {
+            Grip.Left or Grip.Right => 0, Grip.TopLeft or Grip.BottomRight => 45,
+            Grip.Top or Grip.Bottom => 90, Grip.TopRight or Grip.BottomLeft => 135, _ => double.NaN,
+        };
+        if (double.IsNaN(a)) return Cursors.Hand;
+        if (cropArea == null && Current is Mark m) a += m.Angle;
+        int k = (int)Math.Round((a % 180 + 180) % 180 / 45) % 4;
+        return k switch { 0 => Cursors.SizeWE, 1 => Cursors.SizeNWSE, 2 => Cursors.SizeNS, _ => Cursors.SizeNESW };
+    }
+
+    /// <summary>A round arrow for the grab points that rotate (Windows has no such cursor): a 32-pixel cursor file made
+    /// on the spot, white with a dark line so it shows on any picture.</summary>
+    static Cursor MakeRotateCursor()
+    {
+        try
+        {
+            const int S = 32;
+            const double R = 8.5, C = 16;
+            Point At(double deg) => new(C + R * Math.Cos(deg * Math.PI / 180), C + R * Math.Sin(deg * Math.PI / 180));
+            var arc = new StreamGeometry();
+            using (var c = arc.Open())
+            {
+                c.BeginFigure(At(-45), false, false);
+                c.ArcTo(At(215), new Size(R, R), 0, true, SweepDirection.Clockwise, true, false);
+            }
+            arc.Freeze();
+            // The arrowhead at the end of the arc, pointing the way it turns.
+            var end = At(215);
+            var along = Mark.Rotate(new Vector(1, 0), 215 + 90);
+            var outward = Mark.Rotate(new Vector(1, 0), 215);
+            var head = new StreamGeometry();
+            using (var c = head.Open())
+            {
+                c.BeginFigure(end + along * 5.5, true, true);
+                c.LineTo(end + outward * 4.6 - along * 1.5, true, true);
+                c.LineTo(end - outward * 4.6 - along * 1.5, true, true);
+            }
+            head.Freeze();
+            var dv = new DrawingVisual();
+            using (var dc = dv.RenderOpen())
+            {
+                var white = new Pen(Brushes.White, 5.2) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round, LineJoin = PenLineJoin.Round };
+                var dark = new Pen(Brushes.Black, 2.2) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Flat };
+                dc.DrawGeometry(null, white, arc);
+                dc.DrawGeometry(Brushes.White, new Pen(Brushes.White, 3) { LineJoin = PenLineJoin.Round }, head);
+                dc.DrawGeometry(null, dark, arc);
+                dc.DrawGeometry(Brushes.Black, null, head);
+            }
+            var rtb = new RenderTargetBitmap(S, S, 96, 96, PixelFormats.Pbgra32);
+            rtb.Render(dv);
+            var px = new byte[S * S * 4];
+            rtb.CopyPixels(px, S * 4, 0);
+            for (int i = 0; i < px.Length; i += 4)        // a cursor's colors aren't premultiplied by its transparency
+            {
+                int a = px[i + 3];
+                if (a is > 0 and < 255) for (int k = 0; k < 3; k++) px[i + k] = (byte)Math.Min(255, px[i + k] * 255 / a);
+            }
+            using var ms = new System.IO.MemoryStream();
+            var w = new System.IO.BinaryWriter(ms);
+            w.Write((short)0); w.Write((short)2); w.Write((short)1);                     // a cursor file with one picture
+            w.Write((byte)S); w.Write((byte)S); w.Write((byte)0); w.Write((byte)0);
+            w.Write((short)16); w.Write((short)16);                                      // the hot spot: the middle
+            w.Write(40 + S * S * 4 + S * S / 8); w.Write(22);
+            w.Write(40); w.Write(S); w.Write(S * 2); w.Write((short)1); w.Write((short)32);  // BITMAPINFOHEADER, 32 bits
+            w.Write(0); w.Write(S * S * 4); w.Write(0); w.Write(0); w.Write(0); w.Write(0);
+            for (int y = S - 1; y >= 0; y--) w.Write(px, y * S * 4, S * 4);              // rows bottom-up
+            w.Write(new byte[S * S / 8]);                                                 // the mask: transparency decides
+            w.Flush();
+            ms.Position = 0;
+            return new Cursor(ms, true);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("rotate cursor", ex);
+            return Cursors.Hand;
+        }
+    }
+
+    static Point Middle(Rect r) => new(r.X + r.Width / 2, r.Y + r.Height / 2);
+
+    /// <summary>An angle in the range -180..180.</summary>
+    static double Level(double a)
+    {
+        a %= 360;
+        if (a > 180) a -= 360;
+        if (a <= -180) a += 360;
+        return Math.Abs(a) < 1e-9 ? 0 : a;
+    }
+
+    /// <summary>Rotates a drawing to <paramref name="angle"/> degrees about <paramref name="center"/>, which stays put.</summary>
+    static void TurnTo(Mark m, double angle, Point center)
+    {
+        if (m.Frame is not Rect f) return;
+        var toMiddle = Middle(f) - m.Pivot;          // unrotated, from the point it turns about
+        m.SetAngle(Level(angle));
+        var pivot = center - Mark.Rotate(toMiddle, m.Angle);
+        m.SetOffset(m.Offset + (pivot - m.Pivot));
+    }
+
+    /// <summary>Straighten: back to level, about its middle (Ctrl+Z turns it again).</summary>
+    void Straighten(Mark m)
+    {
+        if (m.Frame is not Rect f || m.Angle == 0) return;
+        double a0 = m.Angle;
+        var o0 = m.Offset;
+        TurnTo(m, 0, m.ToWorld(Middle(f)));
+        var o1 = m.Offset;
+        Push(new Op(() => { m.SetAngle(a0); m.SetOffset(o0); }, () => { m.SetAngle(0); m.SetOffset(o1); }));
+        UpdateSelBox();
+        RefreshUi();
+    }
+
+    /// <summary><paramref name="b"/> with the edges the grab point moves taken to <paramref name="p"/> (never smaller than <paramref name="min"/>).</summary>
+    static Rect Resized(Rect b, Grip g, Point p, double min)
+    {
+        double l = b.Left, t = b.Top, r = b.Right, bo = b.Bottom;
+        if (g is Grip.TopLeft or Grip.Left or Grip.BottomLeft) l = Math.Min(p.X, r - min);
+        if (g is Grip.TopRight or Grip.Right or Grip.BottomRight) r = Math.Max(p.X, l + min);
+        if (g is Grip.TopLeft or Grip.Top or Grip.TopRight) t = Math.Min(p.Y, bo - min);
+        if (g is Grip.BottomLeft or Grip.Bottom or Grip.BottomRight) bo = Math.Max(p.Y, t + min);
+        return new Rect(l, t, r - l, bo - t);
+    }
+
+    void BeginGrip(Grip g, Point p)
+    {
+        grip = g;
+        downAt = p;
+        moved = false;
+        if (cropArea is Rect c) { gripBox = c; dragMark = null; Begin(Drag.Grip); return; }
+        var m = Current!;
+        dragMark = m;
+        gripBox = m.Frame ?? Rect.Empty;
+        gripPivot = m.Pivot;
+        gripAngle = m.Angle;
+        if (g == Grip.Turn)
+        {
+            turnCenter = m.ToWorld(Middle(gripBox));
+            turnStart = Math.Atan2(p.Y - turnCenter.Y, p.X - turnCenter.X) * 180 / Math.PI;
+            turnFrom = (m.Angle, m.Offset);
+            Begin(Drag.Grip);
+            return;
+        }
+        gripBefore = m.SaveShape();
+        Begin(Drag.Grip);
+    }
+
+    void MoveGrip(Point p)
+    {
+        if (!moved && (p - downAt).Length * Z < 2) return;
+        moved = true;
+        var m = dragMark;
+        if (m == null)
+        {
+            var area = Snap(Clip(Resized(gripBox, grip, p, 8 / Z)));
+            if (!area.IsEmpty) cropArea = area;
+        }
+        else if (grip is Grip.Start or Grip.End)
+        {
+            var ends = m.Ends!;
+            var fixedEnd = grip == Grip.Start ? ends[1] : ends[0];
+            m.SetEnd(grip == Grip.Start ? 0 : 1, ShapePoints(DrawTool.Line, fixedEnd, p)[1]);
+        }
+        else if (grip == Grip.Tail) m.SetTail(p);
+        else if (grip == Grip.Turn)
+        {
+            double now = Math.Atan2(p.Y - turnCenter.Y, p.X - turnCenter.X) * 180 / Math.PI;
+            double a = Level(turnFrom.Angle + now - turnStart);
+            if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0) a = Math.Round(a / 15) * 15;      // Shift: 15° steps
+            else if (Math.Abs(a - Math.Round(a / 90) * 90) < 3) a = Math.Round(a / 90) * 90;    // it settles level, or on its side
+            TurnTo(m, a, turnCenter);
+            Message?.Invoke($"Rotated {Level(a):0}°", 0.8);
+        }
+        else
+        {
+            double min = m is TextMark t ? Math.Max(t.Look.FontSize * 1.2, 12 / Z) : 6 / Z;
+            // A rotated drawing is resized in its own, rotated, frame.
+            if (gripAngle != 0) p = gripPivot + Mark.Rotate(p - gripPivot, -gripAngle);
+            var r = Resized(gripBox, grip, p, min);
+            if (m is PixelMark)
+            {
+                r = Clip(r);                    // a pixelated area only shows the picture under it
+                if (r.IsEmpty || r.Width * Z < 3 || r.Height * Z < 3) return;
+            }
+            if (m is EmojiMark em) r = Kept(r, grip, 12 / Z, EmojiArt.Aspect(em.Emoji));
+            if (gripAngle != 0)
+            {
+                // Where the new box's corner ends up once rotated as before; the drawing turns about its own corner,
+                // which sits this far from its box (the ring around a text).
+                var corner = gripPivot + Mark.Rotate(r.TopLeft - gripPivot, gripAngle);
+                var k = gripBox.TopLeft - gripPivot;
+                r = new Rect(corner - Mark.Rotate(k, gripAngle) + k, r.Size);
+            }
+            m.SetFrame(r);
+        }
+        UpdateSelBox();
+    }
+
+    /// <summary>A resized box kept to its shape (width over height: 1 for an emoji, wider for a stamp), on the side of the
+    /// grip being dragged.</summary>
+    static Rect Kept(Rect r, Grip g, double min, double aspect)
+    {
+        double h = Math.Max(min, g is Grip.Left or Grip.Right ? r.Width / aspect : g is Grip.Top or Grip.Bottom ? r.Height : Math.Max(r.Width / aspect, r.Height));
+        double w = h * aspect;
+        double x = g is Grip.TopLeft or Grip.Left or Grip.BottomLeft ? r.Right - w : g is Grip.Top or Grip.Bottom ? r.X + (r.Width - w) / 2 : r.X;
+        double y = g is Grip.TopLeft or Grip.Top or Grip.TopRight ? r.Bottom - h : g is Grip.Left or Grip.Right ? r.Y + (r.Height - h) / 2 : r.Y;
+        return new Rect(x, y, w, h);
+    }
+
+    void EndGrip(Mark? m)
+    {
+        if (m == null) { RefreshUi(); return; }       // the crop frame
+        if (grip == Grip.Turn)
+        {
+            if (moved && !(m == editing && editIsNew))
+            {
+                var (a0, o0) = turnFrom;
+                double a1 = m.Angle;
+                var o1 = m.Offset;
+                Push(new Op(() => { m.SetAngle(a0); m.SetOffset(o0); }, () => { m.SetAngle(a1); m.SetOffset(o1); }));
+            }
+            m.MoveDone();
+            RefreshUi();
+            RefocusEditor();
+            return;
+        }
+        if (moved && m is EmojiMark em && em.Frame is Rect box)       // the next one comes out this size
+        {
+            double size = Math.Clamp(box.Height * Z, 16, 512);
+            if (EmojiArt.IsStamp(em.Emoji)) O.StampSize = size; else O.EmojiSize = size;
+        }
+        var before = gripBefore;
+        gripBefore = null;
+        if (moved && before != null && !(m == editing && editIsNew))   // a new text's size goes with it as one step
+        {
+            var after = m.SaveShape()!;
+            Push(new Op(() => m.LoadShape(before), () => m.LoadShape(after)));
+        }
+        m.MoveDone();
+        RefocusEditor();
+    }
+
+    // ------------------------------------------------------------------ crop (the capture editor)
+
+    void UpdateCrop()
+    {
+        if (cropArea is not Rect c)
+        {
+            cropShade.Visibility = cropFrame.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var all = new Rect(0, 0, Surface.ActualWidth, Surface.ActualHeight);
+        var g = new GeometryGroup { FillRule = FillRule.EvenOdd };
+        g.Children.Add(new RectangleGeometry(all));
+        g.Children.Add(new RectangleGeometry(c));
+        cropShade.Data = g;
+        cropShade.Visibility = Visibility.Visible;
+        Canvas.SetLeft(cropFrame, c.X);
+        Canvas.SetTop(cropFrame, c.Y);
+        cropFrame.Width = c.Width;
+        cropFrame.Height = c.Height;
+        cropFrame.StrokeThickness = 1.5 / Z;
+        cropFrame.Visibility = Visibility.Visible;
+    }
+
+    void ApplyCrop()
+    {
+        if (cropArea is not Rect c || CropPicture == null) return;
+        ClearCrop();
+        CropPicture(c);
+        SetTool(DrawTool.Select, false);
+        Message?.Invoke($"Cropped to {Math.Round(c.Width)} × {Math.Round(c.Height)} (Ctrl+Z undoes it)", 1.6);
+    }
+
+    void CancelCrop()
+    {
+        ClearCrop();
+        RefreshUi();
+    }
+
+    void ClearCrop()
+    {
+        if (cropArea == null) return;
+        cropArea = null;
+        UpdateSelBox();
+    }
+
+    public void DeleteSelected()
     {
         if (selected is not Mark m) return;
         RemoveMark(m);
@@ -1557,9 +2745,11 @@ internal sealed class Annotator
         var p = e.GetPosition(Surface);
         if (editing != null)
         {
-            if (editing.Box.IsMouseOver) return;                                // placing the caret or selecting text
+            if (drag != Drag.None) return;
             e.Handled = true;
-            if (editing.Visual.IsMouseOver) { BeginMove(editing, p); return; }    // the ring round the text moves it
+            if (GripAt(p) is Grip eg) { BeginGrip(eg, p); return; }             // resizing the box (or aiming a bubble's tail)
+            if (editing.Box.IsMouseOver) { e.Handled = false; return; }         // placing the caret or selecting text
+            if (editing.Visual.IsMouseOver) { BeginMove(editing, p); return; }    // the ring around the text moves it
             EndEdit();                                                          // a click outside finishes the text
             return;
         }
@@ -1570,6 +2760,7 @@ internal sealed class Annotator
         moved = false;
         dragMark = null;
         clickedText = null;
+        if (GripAt(p) is Grip g) { BeginGrip(g, p); return; }
         switch (Tool)
         {
             case DrawTool.Select:
@@ -1579,8 +2770,38 @@ internal sealed class Annotator
                 if (hit != null) BeginMove(hit, p);
                 return;
             case DrawTool.Text:
-                if (HitTest(p, m => m is TextMark) is TextMark t) { clickedText = t; BeginMove(t, p); return; }
-                StartText(p);
+            case DrawTool.Bubble:
+                bool bubble = Tool == DrawTool.Bubble;
+                if (HitTest(p, m => m is TextMark tm && tm.IsBubble == bubble) is TextMark t) { clickedText = t; BeginMove(t, p); return; }
+                Select(null);
+                Begin(bubble ? Drag.Bubble : Drag.TextBox);
+                return;
+            case DrawTool.Counter:
+                if (HitTest(p, m => m is CounterMark) is CounterMark cm) { Select(cm); BeginMove(cm, p); return; }
+                Select(null);
+                var counter = new CounterMark(p, NextNumber(), NewLook(DrawTool.Counter));
+                layer.Children.Add(counter.Visual);
+                Record(counter);
+                RefreshUi();
+                return;
+            case DrawTool.Emoji:
+                if (HitTest(p, m => m is EmojiMark) is EmojiMark em) { Select(em); BeginMove(em, p); return; }
+                Select(null);
+                double h = (EmojiArt.IsStamp(O.Emoji) ? O.StampSize : O.EmojiSize) / Z, w = h * EmojiArt.Aspect(O.Emoji);
+                var stamp = new EmojiMark(new Rect(p.X - w / 2, p.Y - h / 2, w, h), O.Emoji, NewLook(DrawTool.Emoji));
+                layer.Children.Add(stamp.Visual);
+                Record(stamp);
+                Select(stamp);      // its corners resize it right away
+                return;
+            case DrawTool.Crop:
+                if (cropArea is Rect ca && ca.Contains(p))
+                {
+                    if (e.ClickCount >= 2) { ApplyCrop(); return; }
+                    cropFrom = ca;
+                    Begin(Drag.CropMove);
+                    return;
+                }
+                Begin(Drag.CropNew);
                 return;
             case DrawTool.Cutout:
                 if (HitTest(p, m => m is CutMark) is CutMark c) { Select(c); BeginMove(c, p); return; }
@@ -1593,6 +2814,7 @@ internal sealed class Annotator
                 return;
             case DrawTool.Pen:
             case DrawTool.Highlighter:
+                Select(null);
                 var pen = new ShapeMark(Tool, NewLook(Tool));
                 pen.Points.Add(p);
                 pen.Apply();
@@ -1600,11 +2822,11 @@ internal sealed class Annotator
                 dragMark = pen;
                 Begin(Drag.Pen);
                 return;
-            case DrawTool.Pixelate:
-                Begin(Drag.Pixel);
-                return;
             default:
-                Begin(Drag.Shape);
+                // The drawing just made stays selected: dragging it moves it, its grab points resize it.
+                if (selected is Mark s && s.Hit(p, Tol)) { BeginMove(s, p); return; }
+                Select(null);
+                Begin(Tool == DrawTool.Pixelate ? Drag.Pixel : Drag.Shape);
                 return;
         }
     }
@@ -1629,7 +2851,9 @@ internal sealed class Annotator
         var p = e.GetPosition(Surface);
         if (drag == Drag.None)
         {
-            if (editing == null && e.LeftButton == MouseButtonState.Released) Surface.Cursor = CursorAt(p);
+            if (e.LeftButton != MouseButtonState.Released) return;
+            if (editing != null) editing.Outer.Cursor = GripAt(p) is Grip g ? GripCursor(g) : Cursors.SizeAll;
+            else Surface.Cursor = CursorAt(p);
             return;
         }
         e.Handled = true;
@@ -1640,6 +2864,28 @@ internal sealed class Annotator
                 if (!moved && d.Length * Z < 3) return;
                 moved = true;
                 dragMark!.SetOffset(Keep(dragMark, dragFrom + d));
+                UpdateSelBox();
+                return;
+            case Drag.Grip:
+                MoveGrip(p);
+                return;
+            case Drag.TextBox:
+            case Drag.Bubble:
+                ShowPreview(new Rect(downAt, p));
+                return;
+            case Drag.CropNew:
+                if (!moved && (p - downAt).Length * Z < 3) return;
+                moved = true;
+                var area = Snap(Clip(new Rect(downAt, p)));
+                cropArea = area.IsEmpty ? null : area;
+                UpdateSelBox();
+                return;
+            case Drag.CropMove:
+                var v = p - downAt;
+                double W = Surface.ActualWidth, H = Surface.ActualHeight;
+                v.X = Math.Clamp(v.X, -cropFrom.X, W - cropFrom.Right);
+                v.Y = Math.Clamp(v.Y, -cropFrom.Y, H - cropFrom.Bottom);
+                cropArea = Snap(Rect.Offset(cropFrom, v));
                 UpdateSelBox();
                 return;
             case Drag.Pen:
@@ -1701,12 +2947,27 @@ internal sealed class Annotator
                 if (m != null && moved)
                 {
                     m.MoveDone();
-                    Vector from = dragFrom, to = m.Offset;
-                    Push(new Op(() => { m.SetOffset(from); m.MoveDone(); }, () => { m.SetOffset(to); m.MoveDone(); }));
+                    // Kept as a step, not as where it ended up, so cropping (which moves everything) can't upset undo.
+                    var step = m.Offset - dragFrom;
+                    Push(new Op(() => { m.SetOffset(m.Offset - step); m.MoveDone(); }, () => { m.SetOffset(m.Offset + step); m.MoveDone(); }));
                 }
                 else if (!moved && clickedText != null && editing == null) EditExisting(clickedText);
                 clickedText = null;
                 break;
+            case Drag.Grip:
+                EndGrip(m);
+                break;
+            case Drag.TextBox:
+            case Drag.Bubble:
+                HidePreview();
+                StartText(downAt, p, d == Drag.Bubble);
+                return;
+            case Drag.CropNew:
+            case Drag.CropMove:
+                if (cropArea is Rect ca && (ca.Width * Z < 4 || ca.Height * Z < 4)) cropArea = null;
+                UpdateSelBox();
+                RefreshUi();
+                return;
             case Drag.Pen:
                 if (m is ShapeMark pen)
                 {
@@ -1716,7 +2977,11 @@ internal sealed class Annotator
                 }
                 break;
             case Drag.Shape:
-                if (m != null) Record(m);
+                if (m != null)
+                {
+                    Record(m);
+                    Select(m);
+                }
                 break;
             case Drag.Pixel:
                 HidePreview();
@@ -1735,13 +3000,17 @@ internal sealed class Annotator
         UpdateSelBox();
     }
 
-    Cursor CursorAt(Point p) => Tool switch
+    Cursor CursorAt(Point p) => GripAt(p) is Grip g ? GripCursor(g) : Tool switch
     {
         DrawTool.Select => HitTest(p) != null ? Cursors.SizeAll : Cursors.Arrow,
-        DrawTool.Text => HitTest(p, m => m is TextMark) != null ? Cursors.SizeAll : Cursors.IBeam,
+        DrawTool.Text => HitTest(p, m => m is TextMark { IsBubble: false }) != null ? Cursors.SizeAll : Cursors.IBeam,
+        DrawTool.Bubble => HitTest(p, m => m is TextMark { IsBubble: true }) != null ? Cursors.SizeAll : Cursors.Cross,
+        DrawTool.Counter => HitTest(p, m => m is CounterMark) != null ? Cursors.SizeAll : Cursors.Cross,
         DrawTool.Cutout => HitTest(p, m => m is CutMark) != null ? Cursors.SizeAll : Cursors.Cross,
+        DrawTool.Crop => cropArea is Rect c && c.Contains(p) ? Cursors.SizeAll : Cursors.Cross,
         DrawTool.Eraser => HitTest(p) != null ? Cursors.Hand : Cursors.Cross,
-        _ => Cursors.Cross,
+        DrawTool.Pen or DrawTool.Highlighter => Cursors.Cross,
+        _ => selected?.Hit(p, Tol) == true ? Cursors.SizeAll : Cursors.Cross,
     };
 
     /// <summary>Pixelated areas stay on the picture (they show what is under them).</summary>
@@ -1811,6 +3080,7 @@ internal sealed class Annotator
         if (!pm.HasImage) return;
         layer.Children.Add(pm.Visual);
         Record(pm);
+        Select(pm);
     }
 
     void MakeCut(Rect r, List<Point>? outline)
@@ -1828,7 +3098,7 @@ internal sealed class Annotator
             }
             if (outline.Count < 3 || Math.Abs(area) / 2 * Z * Z < 150)
             {
-                Message?.Invoke("Draw a loop round the part you want to copy", 1.8);
+                Message?.Invoke("Draw a loop around the part you want to copy", 1.8);
                 return;
             }
             double x0 = outline.Min(q => q.X), y0 = outline.Min(q => q.Y), x1 = outline.Max(q => q.X), y1 = outline.Max(q => q.Y);
@@ -1856,10 +3126,26 @@ internal sealed class Annotator
 
     // ------------------------------------------------------------------ text
 
-    void StartText(Point p)
+    /// <summary>
+    /// A new text (or bubble) from a press at <paramref name="a"/> let go at <paramref name="b"/>: a box that size when
+    /// dragged, else a text that grows as it is typed (or a bubble of a usual size).
+    /// </summary>
+    void StartText(Point a, Point b, bool bubble)
     {
-        var look = NewLook(DrawTool.Text);
-        var t = new TextMark(look, new Point(p.X, p.Y - look.FontSize * 0.7));
+        var look = NewLook(bubble ? DrawTool.Bubble : DrawTool.Text);
+        var r = new Rect(a, b);
+        bool dragged = r.Width * Z >= 12 && r.Height * Z >= 8;
+        TextMark t;
+        if (bubble)
+        {
+            double u = look.Unit;
+            if (!dragged) r = new Rect(a.X, a.Y, Math.Max(180 * u, look.FontSize * 9), Math.Max(56 * u, look.FontSize * 3.2));
+            r.Width = Math.Max(r.Width, look.FontSize * 2.5);
+            r.Height = Math.Max(r.Height, look.FontSize * 2.2);
+            t = new TextMark(look, r, true);
+        }
+        else if (dragged) t = new TextMark(look, new Rect(r.X, r.Y, Math.Max(r.Width, look.FontSize * 2), r.Height), false);
+        else t = new TextMark(look, new Point(a.X, a.Y - look.FontSize * 0.7));
         if (look.Bullets) t.Text = "• ";
         else if (look.Numbers) t.Text = "1. ";
         t.Box.PreviewKeyDown += (_, e) => OnTextKey(t, e);
@@ -1963,8 +3249,12 @@ internal sealed class Annotator
     {
         ClosePopup();
         EndEdit();
+        ClearCrop();
         if (selected != null) Select(null);
     }
+
+    /// <summary>The last change made (null: none); hosts compare it to tell whether there is anything unsaved.</summary>
+    public object? LastChange => undo.TryPeek(out var op) ? op : null;
 
     // ------------------------------------------------------------------ undo
 
@@ -2013,30 +3303,77 @@ internal sealed class Annotator
     {
         undo.Push(op);
         redo.Clear();
+        Changed?.Invoke();
     }
+
+    /// <summary>A change the host made (to the picture, say) that Undo and Redo take back and do again.</summary>
+    public void PushOp(Action undoIt, Action redoIt)
+    {
+        Push(new Op(undoIt, redoIt));
+        UpdateSelBox();
+        RefreshUi();
+    }
+
+    /// <summary>Moves every drawing (cropping the picture moves what is on it).</summary>
+    public void ShiftAll(Vector by)
+    {
+        foreach (var m in Marks()) m.SetOffset(m.Offset + by);
+        Refresh();
+    }
+
+    /// <summary>Takes every drawing off (the host flattened them into the picture); <see cref="PutBack"/> undoes it.</summary>
+    public IReadOnlyList<Mark> TakeAll()
+    {
+        CommitText();
+        var all = Marks();
+        baked = Math.Max(baked, all.OfType<CounterMark>().Select(c => c.Number).DefaultIfEmpty(0).Max());
+        layer.Children.Clear();
+        UpdateSelBox();
+        return all;
+    }
+
+    public void PutBack(IReadOnlyList<Mark> all)
+    {
+        layer.Children.Clear();
+        foreach (var m in all) layer.Children.Add(m.Visual);
+        Refresh();
+    }
+
+    /// <summary>Redraws what shows the picture under it (pixelated areas), after the picture changed.</summary>
+    public void Refresh()
+    {
+        foreach (var m in Marks()) m.MoveDone();
+        UpdateSelBox();
+    }
+
+    List<Mark> Marks() => layer.Children.OfType<FrameworkElement>().Select(v => v.Tag).OfType<Mark>().ToList();
 
     public void Undo()
     {
         ClosePopup();
         EndEdit();
+        ClearCrop();
         if (undo.Count == 0) return;
         var op = undo.Pop();
         op.Undo();
         redo.Push(op);
         UpdateSelBox();
         RefreshUi();
+        Changed?.Invoke();
     }
 
     public void Redo()
     {
         ClosePopup();
         EndEdit();
+        ClearCrop();
         if (redo.Count == 0) return;
         var op = redo.Pop();
         op.Redo();
         undo.Push(op);
         UpdateSelBox();
         RefreshUi();
+        Changed?.Invoke();
     }
 
     public void ClearAll()

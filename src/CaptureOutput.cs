@@ -14,6 +14,9 @@ namespace ReadyZoom;
 /// <summary>A saved picture: where, and (with a size limit) what it took to fit.</summary>
 internal sealed record SavedPicture(string Path, ImageFitResult? Fit, long Limit)
 {
+    /// <summary>The file's path was put on the clipboard (Settings › Capture).</summary>
+    public bool PathCopied { get; init; }
+
     /// <summary>A line for the "Saved" message when the size limit changed anything, otherwise null.</summary>
     public string? Note => Fit is not { Changed: true } f ? null
         : f.Fits ? $"Under {SizeText.Bytes(Limit)}: {f.Describe()}"
@@ -34,21 +37,70 @@ internal static class Output
         ".gif" => ImageFormat.Gif, ".png" => ImageFormat.Png, _ => fallback,
     };
 
-    /// <summary>The file name from the pattern in Settings, e.g. "Ready Zoom and Record {date} {time}".</summary>
-    public static string MakeName(string pattern, string kind, string? window, string ext)
+    /// <summary>How {date} and {time} are written in file names (Settings › Capture); none uses characters Windows forbids.</summary>
+    public static readonly string[] DateStyles = { "yyyy-MM-dd", "dd-MM-yyyy", "MM-dd-yyyy", "yyyyMMdd", "d MMM yyyy" };
+    public static readonly string[] TimeStyles = { "HH.mm.ss", "HH-mm-ss", "HHmmss", "h.mm.ss tt" };
+
+    /// <summary>The parts a file name pattern can use, with what each means.</summary>
+    public static readonly (string token, string label, string tip)[] NameParts =
+    {
+        ("{date}", "Date", "Today's date, in the date style below"),
+        ("{time}", "Time", "The time of the capture, in the time style below"),
+        ("{type}", "Type", "Region, Window, Screen, Scrolling, Drawing…"),
+        ("{window}", "Window name", "The title of the window captured (empty for a region)"),
+        ("{number}", "Number", "001, 002, 003… one more for every file"),
+        ("{computer}", "Computer name", "This PC's name"),
+        ("{user}", "User name", "Your Windows user name"),
+    };
+
+    /// <summary>
+    /// The file name the pattern in Settings makes, e.g. "Ready Zoom and Record {date} {time}", without using up a
+    /// {number} (for examples and suggestions).
+    /// </summary>
+    public static string MakeName(AppSettings s, string kind, string? window, string ext, string? pattern = null) =>
+        Format(pattern ?? s.FileNamePattern, kind, window, ext, s.FileDateStyle, s.FileTimeStyle, s.FileNumber);
+
+    /// <summary><see cref="MakeName(AppSettings, string, string?, string, string?)"/> for a file about to be saved: {number} moves on to the next one.</summary>
+    public static string TakeName(AppSettings s, string kind, string? window, string ext)
+    {
+        string name = MakeName(s, kind, window, ext);
+        if (s.FileNamePattern.Contains("{number}", StringComparison.OrdinalIgnoreCase))
+        {
+            s.FileNumber = s.FileNumber >= 999999 ? 1 : s.FileNumber + 1;
+            s.Save();
+        }
+        return name;
+    }
+
+    /// <summary>A name from a fixed pattern (the standard date and time styles).</summary>
+    public static string MakeName(string pattern, string kind, string? window, string ext) =>
+        Format(pattern, kind, window, ext, DateStyles[0], TimeStyles[0], 1);
+
+    static string Format(string pattern, string kind, string? window, string ext, string dateStyle, string timeStyle, int number)
     {
         var now = DateTime.Now;
         string name = pattern
-            .Replace("{date}", now.ToString("yyyy-MM-dd"), StringComparison.OrdinalIgnoreCase)
-            .Replace("{time}", now.ToString("HH.mm.ss"), StringComparison.OrdinalIgnoreCase)
+            .Replace("{date}", now.ToString(dateStyle), StringComparison.OrdinalIgnoreCase)
+            .Replace("{time}", now.ToString(timeStyle), StringComparison.OrdinalIgnoreCase)
             .Replace("{type}", kind, StringComparison.OrdinalIgnoreCase)
             .Replace("{window}", window ?? "", StringComparison.OrdinalIgnoreCase)
-            .Replace("{computer}", Environment.MachineName, StringComparison.OrdinalIgnoreCase);
+            .Replace("{number}", number.ToString("000"), StringComparison.OrdinalIgnoreCase)
+            .Replace("{computer}", Environment.MachineName, StringComparison.OrdinalIgnoreCase)
+            .Replace("{user}", Environment.UserName, StringComparison.OrdinalIgnoreCase);
         foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, ' ');
-        name = string.Join(" ", name.Split(' ', StringSplitOptions.RemoveEmptyEntries)).Trim();
+        name = string.Join(" ", name.Split(' ', StringSplitOptions.RemoveEmptyEntries)).Trim().TrimEnd('.');
         if (name.Length > 150) name = name[..150].Trim();
         return (name.Length == 0 ? "Ready Zoom and Record capture" : name) + ext;
     }
+
+    /// <summary>The folder Save uses: the captures folder, or a folder in it for today, this month or this year.</summary>
+    public static string SaveFolder(AppSettings s) => s.FileFolders switch
+    {
+        SubFolders.Day => Path.Combine(s.SaveFolder, DateTime.Now.ToString("yyyy-MM-dd")),
+        SubFolders.Month => Path.Combine(s.SaveFolder, DateTime.Now.ToString("yyyy-MM")),
+        SubFolders.Year => Path.Combine(s.SaveFolder, DateTime.Now.ToString("yyyy")),
+        _ => s.SaveFolder,
+    };
 
     static string Unique(string folder, string fileName)
     {
@@ -79,7 +131,8 @@ internal static class Output
     public static byte[] Encode(BitmapSource bmp, ImageFormat format, int jpegQuality)
     {
         BitmapSource frame = bmp;
-        if (format is ImageFormat.Jpeg or ImageFormat.Bmp && bmp.Format != PixelFormats.Bgr32)
+        bool palette = bmp.Format == PixelFormats.Indexed8 && format != ImageFormat.Jpeg;
+        if (format is ImageFormat.Jpeg or ImageFormat.Bmp && bmp.Format != PixelFormats.Bgr32 && !palette)
             frame = new FormatConvertedBitmap(bmp, PixelFormats.Bgr32, null, 0);    // no alpha in these formats
         return EncodeAs(frame, format, jpegQuality);
     }
@@ -97,44 +150,90 @@ internal static class Output
     /// <summary>The size limit for saved pictures in bytes (0: none).</summary>
     public static long Limit(AppSettings s) => s.CaptureMaxKB > 0 ? (long)(s.CaptureMaxKB * 1024) : 0;
 
-    /// <summary>Writes the picture, made to fit the size limit in Settings when there is one (on a worker thread).</summary>
-    static async Task<SavedPicture> WriteFittedAsync(BitmapSource bmp, string path, ImageFormat format, AppSettings s)
+    /// <summary>
+    /// Writes the picture: with at most 256 colors when Settings says so (PNG, BMP, TIFF), made to fit the size limit
+    /// when there is one (on a worker thread), and its path then copied when Settings says so. With "ask for the quality
+    /// each time" on, a small window asks first; Cancel there throws <see cref="OperationCanceledException"/>.
+    /// </summary>
+    static async Task<SavedPicture> WriteFittedAsync(BitmapSource bmp, string path, ImageFormat format, AppSettings s, Window? owner, bool mayAsk)
     {
+        int quality = s.JpegQuality;
+        bool reduce = s.Reduce256;
+        if (mayAsk && s.AskQuality && format != ImageFormat.Gif)
+        {
+            var q = QualityWindow.Ask(owner, bmp, format, s, path);
+            if (q == null) throw new OperationCanceledException();
+            (quality, reduce) = q.Value;
+        }
+        if (reduce && format is ImageFormat.Png or ImageFormat.Bmp or ImageFormat.Tiff)
+        {
+            var source = Frozen(bmp);       // frozen here, on the picture's own thread, so the worker can read it
+            bmp = await Task.Run(() => ImageFit.Reduce256(source));
+        }
         long limit = Limit(s);
+        SavedPicture saved;
         if (limit <= 0)
         {
-            Write(bmp, path, format, s.JpegQuality);
-            return new SavedPicture(path, null, limit);
+            var frozen = Frozen(bmp);
+            await Task.Run(() => Write(frozen, path, format, quality));
+            saved = new SavedPicture(path, null, limit);
         }
-        var fit = await ImageFit.RunAsync(bmp, format, s.JpegQuality, limit);
-        await Task.Run(() => WriteBytes(fit.Bytes, path));
-        Log.Write($"Saved {Path.GetFileName(path)} under {limit / 1024} KB: {fit.Describe()} (from {fit.SourceWidth}x{fit.SourceHeight}, fits {fit.Fits})");
-        return new SavedPicture(path, fit, limit);
+        else
+        {
+            var fit = await ImageFit.RunAsync(bmp, format, quality, limit);
+            await Task.Run(() => WriteBytes(fit.Bytes, path));
+            Log.Write($"Saved {Path.GetFileName(path)} under {limit / 1024} KB: {fit.Describe()} (from {fit.SourceWidth}x{fit.SourceHeight}, fits {fit.Fits})");
+            saved = new SavedPicture(path, fit, limit);
+        }
+        return s.CopyPathAfterSave && CopyText(path) ? saved with { PathCopied = true } : saved;
     }
 
-    /// <summary>Saves straight to the capture folder with the preferred format and name.</summary>
-    public static Task<SavedPicture> SaveAsync(BitmapSource bmp, AppSettings s, string kind, string? window)
+    /// <summary>A frozen copy that a worker thread can read (the picture itself when it is frozen already).</summary>
+    public static BitmapSource Frozen(BitmapSource bmp)
     {
-        Directory.CreateDirectory(s.SaveFolder);
-        string path = Unique(s.SaveFolder, MakeName(s.FileNamePattern, kind, window, Extension(s.CaptureFormat)));
-        return WriteFittedAsync(bmp, path, s.CaptureFormat, s);
+        if (bmp.IsFrozen) return bmp;
+        if (bmp.CanFreeze) { var c = bmp.Clone(); c.Freeze(); return c; }
+        var conv = new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0);
+        var px = new byte[conv.PixelWidth * conv.PixelHeight * 4];
+        conv.CopyPixels(px, conv.PixelWidth * 4, 0);
+        var copy = BitmapSource.Create(conv.PixelWidth, conv.PixelHeight, bmp.DpiX, bmp.DpiY, PixelFormats.Bgra32, null, px, conv.PixelWidth * 4);
+        copy.Freeze();
+        return copy;
     }
 
-    /// <summary>Asks where to save. Null when cancelled.</summary>
-    public static async Task<SavedPicture?> SaveAsAsync(BitmapSource bmp, AppSettings s, string kind, string? window, Window? owner)
+    /// <summary>
+    /// Saves straight to the capture folder with the preferred format and name. mayAsk: false where a window can't
+    /// come up (still zoom covers the screen).
+    /// </summary>
+    public static Task<SavedPicture> SaveAsync(BitmapSource bmp, AppSettings s, string kind, string? window, Window? owner = null, bool mayAsk = true)
     {
-        Directory.CreateDirectory(s.SaveFolder);
+        string folder = SaveFolder(s);
+        Directory.CreateDirectory(folder);
+        string path = Unique(folder, TakeName(s, kind, window, Extension(s.CaptureFormat)));
+        return WriteFittedAsync(bmp, path, s.CaptureFormat, s, owner, mayAsk);
+    }
+
+    /// <summary>Saves over a file saved before (the editor's Save after the first one), in that file's format.</summary>
+    public static Task<SavedPicture> SaveToAsync(BitmapSource bmp, AppSettings s, string path, Window? owner = null) =>
+        WriteFittedAsync(bmp, path, FormatFromPath(path, s.CaptureFormat), s, owner, true);
+
+    /// <summary>Asks where to save. Null when canceled.</summary>
+    public static async Task<SavedPicture?> SaveAsAsync(BitmapSource bmp, AppSettings s, string kind, string? window, Window? owner, bool mayAsk = true)
+    {
+        string folder = SaveFolder(s);
+        Directory.CreateDirectory(folder);
         var formats = new[] { ImageFormat.Png, ImageFormat.Jpeg, ImageFormat.Bmp, ImageFormat.Tiff, ImageFormat.Gif };
         var dlg = new Microsoft.Win32.SaveFileDialog
         {
-            Title = Limit(s) > 0 ? $"Save capture (kept under {SizeText.Kb(s.CaptureMaxKB)})" : "Save capture", InitialDirectory = s.SaveFolder,
-            FileName = MakeName(s.FileNamePattern, kind, window, Extension(s.CaptureFormat)),
+            Title = Limit(s) > 0 ? $"Save capture (kept under {SizeText.Kb(s.CaptureMaxKB)})" : "Save capture", InitialDirectory = folder,
+            FileName = TakeName(s, kind, window, Extension(s.CaptureFormat)),
             Filter = "PNG image|*.png|JPEG image|*.jpg;*.jpeg|Bitmap|*.bmp|TIFF image|*.tif;*.tiff|GIF image|*.gif",
             FilterIndex = Array.IndexOf(formats, s.CaptureFormat) + 1, AddExtension = true,
         };
         if (dlg.ShowDialog(owner) != true) return null;
         var fmt = FormatFromPath(dlg.FileName, formats[Math.Clamp(dlg.FilterIndex - 1, 0, formats.Length - 1)]);
-        return await WriteFittedAsync(bmp, dlg.FileName, fmt, s);
+        try { return await WriteFittedAsync(bmp, dlg.FileName, fmt, s, owner, mayAsk); }
+        catch (OperationCanceledException) { return null; }
     }
 
     /// <summary>A PNG in the temp folder, for handing the picture to another app.</summary>
@@ -169,29 +268,11 @@ internal static class Output
         return false;
     }
 
-    /// <summary>Prints the picture, as large as fits on the page, turned to landscape when it is wide.</summary>
-    public static void Print(BitmapSource bmp, string title)
-    {
-        var dlg = new PrintDialog();
-        try
-        {
-            if (dlg.PrintTicket != null)
-                dlg.PrintTicket.PageOrientation = bmp.PixelWidth > bmp.PixelHeight
-                    ? System.Printing.PageOrientation.Landscape : System.Printing.PageOrientation.Portrait;
-        }
-        catch { }
-        if (dlg.ShowDialog() != true) return;
-        double pw = dlg.PrintableAreaWidth, ph = dlg.PrintableAreaHeight, margin = 36;
-        var img = new Image { Source = bmp, Stretch = Stretch.Uniform, Width = pw - margin * 2, Height = ph - margin * 2 };
-        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-        var page = new Grid { Width = pw, Height = ph };
-        img.HorizontalAlignment = HorizontalAlignment.Center;
-        img.VerticalAlignment = VerticalAlignment.Center;
-        page.Children.Add(img);
-        page.Measure(new Size(pw, ph));
-        page.Arrange(new Rect(0, 0, pw, ph));
-        dlg.PrintVisual(page, title);
-    }
+    /// <summary>
+    /// Prints the picture the way Settings › Printing says (fit, turn, center, colors, date and time), after the print
+    /// options when those are asked for each time. False when canceled.
+    /// </summary>
+    public static bool Print(BitmapSource bmp, string title, App app, Window? owner) => PrintLayout.Print(bmp, title, app, owner);
 
     /// <summary>Reads the text in a picture with Windows' built-in (offline) text recognition.</summary>
     public static async Task<string?> RecognizeTextAsync(BitmapSource bmp)

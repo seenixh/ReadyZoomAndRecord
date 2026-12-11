@@ -316,7 +316,7 @@ internal sealed class LiveZoom
                     }
                     if (placed == null || m.Handle != placed.Handle) { placed = m; interval = FrameInterval(m); }
                     outW = lw - 2 * bw; outH = lh - 2 * bw; dx = dy = bw;
-                    left = c.X - outW / (2 * zoom);       // centred exactly on the pointer
+                    left = c.X - outW / (2 * zoom);       // centered exactly on the pointer
                     top = c.Y - outH / (2 * zoom);
                 }
 

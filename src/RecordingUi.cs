@@ -17,6 +17,7 @@ using Windows.Media.Transcoding;
 using Windows.Storage;
 using static ReadyZoom.Native;
 using Path = System.IO.Path;
+using static ReadyZoom.EditorChrome;
 
 namespace ReadyZoom;
 
@@ -183,7 +184,8 @@ internal sealed class RecordingWindow : Window
     readonly TextBlock playGlyph = new() { Text = "", FontFamily = Kit.Glyphs, FontSize = 16 };
     readonly ProgressBar progress = new() { Height = 4, Visibility = Visibility.Collapsed, Margin = new Thickness(0, 6, 0, 0) };
     readonly DispatcherTimer tick = new() { Interval = TimeSpan.FromMilliseconds(40) };
-    readonly StackPanel buttons = new() { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+    readonly WrapPanel actions = new();      // the toolbar (switched off with the menu bar while a save is running)
+    readonly Menu menuBar;
     readonly TextBlock sizeNote = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
     readonly SizeLimitBox limitBox;
     TimeSpan duration;
@@ -198,9 +200,9 @@ internal sealed class RecordingWindow : Window
         this.title = title;
         this.video = video;
         Title = "Ready Zoom and Record recording";
-        ThemeMode = ThemeMode.System;
+        ThemeMode = ThemeMode.Dark;         // dark like the picture editor, with the same menu bar and toolbar
         if (app.WindowIcon != null) Icon = app.WindowIcon;
-        Width = 900; Height = 640; MinWidth = 640; MinHeight = 440;
+        Width = 920; Height = 700; MinWidth = 640; MinHeight = 480;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
 
         var root = new DockPanel { Margin = new Thickness(18, 12, 18, 14) };
@@ -246,35 +248,6 @@ internal sealed class RecordingWindow : Window
         bottom.Children.Add(progress);
 
         var foot = new DockPanel { Margin = new Thickness(0, 12, 0, 0) };
-        Button B(string text, Func<Task> a, bool accent = false)
-        {
-            var b = new Button { Content = text, Padding = new Thickness(16, 6, 16, 6), Margin = new Thickness(8, 0, 0, 0) };
-            if (accent && TryFindResource("AccentButtonStyle") is Style st) b.Style = st;
-            b.Click += async (_, _) => { if (!busy) await RunAsync(a); };
-            return b;
-        }
-        buttons.Children.Add(B("Discard", () => { Discard(); return Task.CompletedTask; }));
-        buttons.Children.Add(B("Open in player", () => { Process.Start(new ProcessStartInfo(file) { UseShellExecute = true }); return Task.CompletedTask; }));
-        buttons.Children.Add(B("Copy file", CopyFileAsync));
-        var export = B("GIF / WebM  ▾", () => Task.CompletedTask);
-        export.ToolTip = "Save the kept part as an animated GIF or a WebM video";
-        export.Click += (_, _) =>
-        {
-            if (busy) return;
-            var menu = new ContextMenu { PlacementTarget = export, Placement = System.Windows.Controls.Primitives.PlacementMode.Top };
-            var g = new MenuItem { Header = "Animated GIF…" };
-            g.Click += (_, _) => Export(ExportKind.Gif);
-            var w = new MenuItem { Header = "WebM video…" };
-            w.Click += (_, _) => Export(ExportKind.Webm);
-            menu.Items.Add(g);
-            menu.Items.Add(w);
-            menu.IsOpen = true;
-        };
-        buttons.Children.Add(export);
-        buttons.Children.Add(B("Save as…", SaveAsAsync));
-        buttons.Children.Add(B("Save", () => SaveAsync(null), accent: true));
-        DockPanel.SetDock(buttons, Dock.Right);
-        foot.Children.Add(buttons);
         status.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
         status.Text = $"Saves to {app.Settings.VideoFolder}";
         foot.Children.Add(status);
@@ -284,7 +257,63 @@ internal sealed class RecordingWindow : Window
 
         var screen = new Border { Background = Brushes.Black, CornerRadius = new CornerRadius(6), Child = player, ClipToBounds = true };
         root.Children.Add(screen);
-        Content = root;
+
+        // On top, as in the picture editor: a menu bar with every command and its shortcut, and a toolbar.
+        void Do(Func<Task> a) { if (!busy) _ = RunAsync(a); }
+        void Now(Action a) { if (!busy) a(); }
+        actions.Children.Add(Kit.IconButton(Icons.Floppy, $"Save to {app.Settings.VideoFolder} (Ctrl+S)", () => Do(() => SaveAsync(null))));
+        actions.Children.Add(Kit.IconButton(Icons.FloppyAs, "Save as: choose where and the name (Ctrl+Shift+S)", () => Do(SaveAsAsync)));
+        actions.Children.Add(Kit.IconButton(Icons.Copy, "Copy the video file, to paste into a folder, chat or email (Ctrl+C)", () => Do(CopyFileAsync)));
+        actions.Children.Add(Kit.IconButton(Icons.Player, "Open it in your video player", () => Now(OpenInPlayer)));
+        actions.Children.Add(Kit.Chip("GIF", "Save the kept part as an animated GIF", () => Now(() => Export(ExportKind.Gif))));
+        actions.Children.Add(Kit.Chip("WebM", "Save the kept part as a WebM video", () => Now(() => Export(ExportKind.Webm))));
+        actions.Children.Add(Kit.Separator());
+        actions.Children.Add(Kit.IconButton(Icons.TrimStart, "Start the kept part here, at the playhead (I)", () => Now(TrimHereStart)));
+        actions.Children.Add(Kit.IconButton(Icons.TrimEnd, "End the kept part here, at the playhead (O)", () => Now(TrimHereEnd)));
+        actions.Children.Add(Kit.IconButton(Icons.KeepAll, "Keep it all (undo the trim)", () => Now(KeepAll)));
+        actions.Children.Add(Kit.Separator());
+        actions.Children.Add(Kit.IconButton(Icons.Trash, "Discard: throw this recording away", () => Now(Discard)));
+        actions.Children.Add(Kit.Separator());
+        actions.Children.Add(Kit.GlyphButton("\uE713", "Settings", () => app.ShowSettings("Recording"), 15));
+        var toolbar = Strip(actions, new Thickness(0, 0, 0, 1));
+        toolbar.Padding = new Thickness(6, 4, 6, 4);
+
+        menuBar = MenuBar(
+            MenuHead("_File",
+                Item("_Save", "Ctrl+S", () => Do(() => SaveAsync(null)), Icons.Floppy),
+                Item("Save _as…", "Ctrl+Shift+S", () => Do(SaveAsAsync), Icons.FloppyAs),
+                Item("Save as _GIF…", null, () => Now(() => Export(ExportKind.Gif))),
+                Item("Save as _WebM…", null, () => Now(() => Export(ExportKind.Webm))),
+                new Separator(),
+                Item("_Copy the video file", "Ctrl+C", () => Do(CopyFileAsync), Icons.Copy),
+                Item("_Open in your video player", null, () => Now(OpenInPlayer), Icons.Player),
+                new Separator(),
+                Item("_Discard…", null, () => Now(Discard), Icons.Trash),
+                new Separator(),
+                Item("Se_ttings…", null, () => app.ShowSettings("Recording")),
+                Item("C_lose", "Esc", Close)),
+            MenuHead("_Trim",
+                Item("_Start here", "I", () => Now(TrimHereStart), Icons.TrimStart),
+                Item("_End here", "O", () => Now(TrimHereEnd), Icons.TrimEnd),
+                Item("_Keep it all", null, () => Now(KeepAll), Icons.KeepAll)),
+            MenuHead("_Play",
+                Item("_Play or pause", "Space", () => Now(TogglePlay), Icons.Player),
+                Item("Go to the _start", "Home", () => Now(GoToStart)),
+                Item("Go to the _end", "End", () => Now(GoToEnd)),
+                new Separator(),
+                Item("_Back a frame", "Left", () => Now(() => Step(-1 / 30.0))),
+                Item("_Forward a frame", "Right", () => Now(() => Step(1 / 30.0))),
+                Item("Back a second", "Ctrl+Left", () => Now(() => Step(-1))),
+                Item("Forward a second", "Ctrl+Right", () => Now(() => Step(1)))));
+
+        var top = new StackPanel();
+        top.Children.Add(menuBar);
+        top.Children.Add(toolbar);
+        var outer = new DockPanel();
+        DockPanel.SetDock(top, Dock.Top);
+        outer.Children.Add(top);
+        outer.Children.Add(root);
+        Content = outer;
 
         player.Source = new Uri(file);
         player.MediaOpened += (_, _) =>
@@ -382,23 +411,33 @@ internal sealed class RecordingWindow : Window
 
     void OnKey(object sender, KeyEventArgs e)
     {
-        if (busy) return;
-        bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+        if (busy || HasKeys(menuBar)) return;      // the menu bar's own keys (Esc closes it, not the window)
+        bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0, shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
         switch (e.Key)
         {
             case Key.Space: TogglePlay(); break;
-            case Key.I: trim.Start = Math.Min(player.Position.TotalSeconds, trim.End - 0.2); UpdateTime(); break;
-            case Key.O: trim.End = Math.Max(player.Position.TotalSeconds, trim.Start + 0.2); UpdateTime(); break;
-            case Key.Home: player.Position = TimeSpan.FromSeconds(trim.Start); UpdateTime(); break;
-            case Key.End: player.Position = TimeSpan.FromSeconds(trim.End); UpdateTime(); break;
-            case Key.Left: player.Position -= TimeSpan.FromSeconds(ctrl ? 1 : 1 / 30.0); UpdateTime(); break;
-            case Key.Right: player.Position += TimeSpan.FromSeconds(ctrl ? 1 : 1 / 30.0); UpdateTime(); break;
+            case Key.I: TrimHereStart(); break;
+            case Key.O: TrimHereEnd(); break;
+            case Key.Home: GoToStart(); break;
+            case Key.End: GoToEnd(); break;
+            case Key.Left: Step(ctrl ? -1 : -1 / 30.0); break;
+            case Key.Right: Step(ctrl ? 1 : 1 / 30.0); break;
+            case Key.S when ctrl && shift: _ = RunAsync(SaveAsAsync); break;
             case Key.S when ctrl: _ = RunAsync(() => SaveAsync(null)); break;
+            case Key.C when ctrl: _ = RunAsync(CopyFileAsync); break;
             case Key.Escape: Close(); break;
             default: return;
         }
         e.Handled = true;
     }
+
+    void TrimHereStart() { trim.Start = Math.Min(player.Position.TotalSeconds, trim.End - 0.2); UpdateTime(); UpdateSizeNote(); }
+    void TrimHereEnd() { trim.End = Math.Max(player.Position.TotalSeconds, trim.Start + 0.2); UpdateTime(); UpdateSizeNote(); }
+    void KeepAll() { trim.Start = 0; trim.End = duration.TotalSeconds; UpdateTime(); UpdateSizeNote(); }
+    void GoToStart() { player.Position = TimeSpan.FromSeconds(trim.Start); UpdateTime(); }
+    void GoToEnd() { player.Position = TimeSpan.FromSeconds(trim.End); UpdateTime(); }
+    void Step(double seconds) { player.Position += TimeSpan.FromSeconds(seconds); UpdateTime(); }
+    void OpenInPlayer() => Process.Start(new ProcessStartInfo(file) { UseShellExecute = true });
 
     async Task RunAsync(Func<Task> a)
     {
@@ -414,7 +453,7 @@ internal sealed class RecordingWindow : Window
     {
         busy = true;
         SetPlaying(false);
-        buttons.IsEnabled = false;
+        actions.IsEnabled = menuBar.IsEnabled = false;
         limitBox.IsEnabled = false;
         try
         {
@@ -442,7 +481,7 @@ internal sealed class RecordingWindow : Window
         finally
         {
             busy = false;
-            buttons.IsEnabled = true;
+            actions.IsEnabled = menuBar.IsEnabled = true;
             limitBox.IsEnabled = true;
             progress.Visibility = Visibility.Collapsed;
         }
@@ -463,7 +502,7 @@ internal sealed class RecordingWindow : Window
         return (r.Fits ? $"Under {SizeText.Bytes(limit)}: " : $"Couldn't get under {SizeText.Bytes(limit)}: ") + r.Describe(info);
     }
 
-    string DefaultName() => Output.MakeName(app.Settings.FileNamePattern, "Recording", title, ".mp4");
+    string DefaultName() => Output.MakeName(app.Settings, "Recording", title, ".mp4");
 
     async Task SaveAsync(string? path)
     {

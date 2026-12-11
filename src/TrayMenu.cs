@@ -167,7 +167,7 @@ internal sealed class TrayMenu : Window
         var cap = new WrapPanel { MaxWidth = 4 * 100 };
         cap.Children.Add(Tile("", "Region", Tip("Drag an area, or click a window", Short(S.HotkeyRegion)), app.CaptureRegion, accent: true));
         cap.Children.Add(Tile("", "Full screen", Tip("The screen the mouse is on", Short(S.HotkeyFullScreen)), app.CaptureFullScreen));
-        cap.Children.Add(Tile("", "Window", Tip("Click a window", Short(S.HotkeyWindow)), app.CaptureWindow));
+        cap.Children.Add(Tile("", "Window", Tip("Click a window", Short(S.HotkeyWindow)), () => app.CaptureWindow()));
         cap.Children.Add(Tile("", "Window from list", Tip("Pick from the open windows", Short(S.HotkeyWindowList)), ShowWindowList, keepOpen: true));
         cap.Children.Add(Tile("", "Last region", Tip("The same area again", Short(S.HotkeyLastRegion)), app.CaptureLastRegion, enabled: S.LastRegion != null));
         cap.Children.Add(Tile("", "Scrolling", Tip("Scroll a window and capture all of it", Short(S.HotkeyScroll)), () => app.CaptureScrolling(false)));

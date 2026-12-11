@@ -42,8 +42,8 @@ internal sealed record ImageFitResult(byte[] Bytes, int Width, int Height, int S
 
 /// <summary>
 /// Saves a picture under a file size while keeping as many pixels as it can: first the format's own ways of
-/// saving space at full size (JPEG quality down to <see cref="JpegFloor"/>; for PNG, TIFF, BMP and GIF 24-bit colour, then
-/// its exact colours when there are 256 or fewer, then a 256-colour palette), and only then a smaller picture, as large
+/// saving space at full size (JPEG quality down to <see cref="JpegFloor"/>; for PNG, TIFF, BMP and GIF 24-bit color, then
+/// its exact colors when there are 256 or fewer, then a 256-color palette), and only then a smaller picture, as large
 /// as still fits.
 /// </summary>
 internal static class ImageFit
@@ -116,9 +116,12 @@ internal static class ImageFit
             s = guess;
         }
         if (bestPx == null) return Result(smallest, smallest.Px, W, H, f) with { Fits = false };
-        // At that size, the best quality that still fits (a higher JPEG quality, or full colour instead of 256).
+        // At that size, the best quality that still fits (a higher JPEG quality, or full color instead of 256).
         return Result(Best(bestPx, f, quality, limit, compactOnly: false), bestPx, W, H, f);
     }
+
+    /// <summary>The picture with at most 256 colors: its exact colors when it has that few, otherwise the best 256.</summary>
+    public static BitmapSource Reduce256(BitmapSource bmp) => Px.From(bmp).Indexed(out _);
 
     sealed record Attempt(byte[] Bytes, string Quality, bool Fits, Px Px);
 
@@ -151,10 +154,10 @@ internal static class ImageFit
 
         var indexed = p.Indexed(out bool exact);
         var idxBytes = Output.EncodeAs(indexed, f, 100);
-        string idxQuality = exact ? "" : "256 colours";
+        string idxQuality = exact ? "" : "256 colors";
         if (exact || compactOnly || f == ImageFormat.Gif)
-            return new(idxBytes, idxQuality, idxBytes.Length <= limit, p);       // exact colours: smallest and loses nothing
-        // Full colour if it fits, otherwise 256 colours.
+            return new(idxBytes, idxQuality, idxBytes.Length <= limit, p);       // exact colors: smallest and loses nothing
+        // Full color if it fits, otherwise 256 colors.
         var rgb = Output.EncodeAs(new FormatConvertedBitmap(p.ToBitmap(), PixelFormats.Bgr24, null, 0), f, 100);
         if (rgb.Length <= limit) return new(rgb, "", true, p);
         return new(idxBytes, idxQuality, idxBytes.Length <= limit, p);
@@ -200,7 +203,7 @@ internal static class ImageFit
             return p;
         }
 
-        /// <summary>An 8-bit palette picture: its exact colours when there are 256 or fewer, otherwise the best 256.</summary>
+        /// <summary>An 8-bit palette picture: its exact colors when there are 256 or fewer, otherwise the best 256.</summary>
         public BitmapSource Indexed(out bool exact)
         {
             var map = new Dictionary<uint, int>();

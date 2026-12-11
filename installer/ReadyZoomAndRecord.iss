@@ -141,8 +141,8 @@ begin
   if Updating then Result := '--tray' else Result := '';
 end;
 
-// Asks a running Ready Zoom and Record to exit (it saves its settings first; one that is recording asks before it
-// stops), and waits up to 15 seconds for it to go. True once none is running.
+// Asks a running Ready Zoom and Record to exit (it saves its settings first; one that is recording, or has a picture
+// open that isn't saved, asks first), and waits up to 15 seconds for it to go. True once none is running.
 function CloseRunningCopy(Exe: String): Boolean;
 var
   Code, I: Integer;
@@ -177,8 +177,13 @@ begin
     ExtractTemporaryFile('{#ExeName}');
     Exe := ExpandConstant('{tmp}\{#ExeName}');
   end;
-  if not CloseRunningCopy(Exe) then
-    Result := 'Ready Zoom and Record is still running. Right-click its icon in the notification area, choose Exit, then run this installer again.';
+  while not CloseRunningCopy(Exe) do
+    if SuppressibleMsgBox('Ready Zoom and Record is still running. If it is asking whether to save a picture, answer it first, then click Retry.',
+                          mbInformation, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
+    begin
+      Result := 'Ready Zoom and Record is still running. Right-click its icon in the notification area, choose Exit, then run this installer again.';
+      exit;
+    end;
 end;
 
 function InitializeUninstall(): Boolean;
@@ -186,9 +191,9 @@ begin
   Result := CloseRunningCopy(ExpandConstant('{app}\{#ExeName}'));
   while not Result do
   begin
-    if SuppressibleMsgBox('Ready Zoom and Record is still running. Right-click its icon in the notification area, choose Exit, then click Retry.',
+    if SuppressibleMsgBox('Ready Zoom and Record is still running. If it is asking whether to save a picture, answer it first, then click Retry.',
                           mbInformation, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then exit;
-    Result := not CheckForMutexes('{#Mutex}');
+    Result := CloseRunningCopy(ExpandConstant('{app}\{#ExeName}'));
   end;
 end;
 

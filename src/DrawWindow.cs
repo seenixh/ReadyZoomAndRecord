@@ -71,7 +71,8 @@ internal sealed class DrawWindow : Window
         ann.AddTools(row);
         row.Children.Add(Kit.Separator());
         row.Children.Add(Kit.IconButton(Icons.Board, "Whiteboard / blackboard / see-through (W, K)", NextBoard));
-        row.Children.Add(Kit.IconButton(Icons.Camera, "Capture the screen with your drawing (Enter)", CaptureScreen));
+        row.Children.Add(Kit.IconButton(Icons.Camera, "Capture the screen with your drawing (Enter)", () => CaptureScreen(false)));
+        row.Children.Add(Kit.IconButton(Icons.Copy, "Copy the screen with your drawing to the clipboard (Ctrl+C)", () => CaptureScreen(true)));
         row.Children.Add(Kit.IconButton(Icons.Close, "Stop drawing (Esc)", Close));
         toolbar = Kit.Bar(ann.WithOptions(row));
         toolbar.Margin = new Thickness(14, 14, 14, 0);
@@ -117,7 +118,8 @@ internal sealed class DrawWindow : Window
         switch (key)
         {
             case Key.Escape: if (!ann.Escape()) Close(); return;
-            case Key.Enter: CaptureScreen(); return;
+            case Key.Enter: CaptureScreen(false); return;
+            case Key.C when mods == ModifierKeys.Control: CaptureScreen(true); return;
             case Key.W when mods == ModifierKeys.None: SetBoard(board == 1 ? 0 : 1); return;
             case Key.K when mods == ModifierKeys.None: SetBoard(board == 2 ? 0 : 2); return;
             case Key.Tab: toolbar.Visibility = toolbar.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible; return;
@@ -134,7 +136,8 @@ internal sealed class DrawWindow : Window
         ShowOsd(b switch { 1 => "Whiteboard", 2 => "Blackboard", _ => "See-through" }, 0.9);
     }
 
-    async void CaptureScreen()
+    /// <summary>Captures the screen with the drawing on it (the toolbar left out): to the capture menu, or to the clipboard.</summary>
+    async void CaptureScreen(bool copy)
     {
         if (capturing) return;
         capturing = true;
@@ -147,9 +150,11 @@ internal sealed class DrawWindow : Window
             await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Render);
             await System.Threading.Tasks.Task.Delay(80);
             try { DwmFlush(); } catch { }
-            var cap = Capture.Screen(mon.Bounds, app.Settings.CaptureCursor);
+            var cap = Capture.Screen(mon.Bounds, !copy && app.Settings.CaptureCursor);
             toolbar.Visibility = Visibility.Visible;
-            app.HandleCapture(cap.Bitmap, "Drawing", null);
+            if (copy && app.Settings.CaptureSound) Shutter.Play();
+            if (copy) ShowOsd(Output.CopyImage(cap.Bitmap) ? "Copied to the clipboard" : "The clipboard is busy; try again", 1.4);
+            else app.HandleCapture(cap.Bitmap, "Drawing", null);
         }
         catch (Exception ex) { Log.Error("draw capture", ex); toolbar.Visibility = Visibility.Visible; }
         finally { capturing = false; }

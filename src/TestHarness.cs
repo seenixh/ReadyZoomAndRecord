@@ -329,7 +329,7 @@ internal static class TestHarness
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var lines = new System.Collections.Generic.List<string>();
         var r = GifExport.RunToFitAsync(args[1], args[2], TimeSpan.FromSeconds(D(args[6])), TimeSpan.FromSeconds(D(args[7])), o, null, m => lines.Add(m), default).GetAwaiter().GetResult();
-        Write(args[2], $"{(r.Fits ? "ok" : "over")} {r.Bytes / 1024} KB: {r.Width}x{r.Height} {r.Fps}fps {r.Colors} colours, {r.Frames} frames, {r.Attempts} tries, {sw.Elapsed.TotalSeconds:0.0}s" +
+        Write(args[2], $"{(r.Fits ? "ok" : "over")} {r.Bytes / 1024} KB: {r.Width}x{r.Height} {r.Fps}fps {r.Colors} colors, {r.Frames} frames, {r.Attempts} tries, {sw.Elapsed.TotalSeconds:0.0}s" +
                        Environment.NewLine + string.Join(Environment.NewLine, lines));
         return r.Fits ? 0 : 1;
     }

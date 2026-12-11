@@ -208,7 +208,7 @@ internal sealed class ExportDialog : Window
         foreach (var w in new[] { 1920, 1600, 1280, 1024, 800, 640, 480, 320 }) if (w < info.Width) widths.Add((w, $"{w} px wide"));
         Row("Width", "GIFs get big fast; 800 px is plenty for most chats and docs.", Combo(widths, gif.Width, v => gif.Width = v), sizeNote);
 
-        Row("Colours", "GIF allows up to 256 per frame. Screens of apps and text rarely need more than 64.",
+        Row("Colors", "GIF allows up to 256 per frame. Screens of apps and text rarely need more than 64.",
             Combo(new[] { (256, "256 (best)"), (128, "128"), (64, "64"), (32, "32"), (16, "16 (smallest)") }, gif.Colors, v => gif.Colors = v));
         Row("Playback speed", "Speed it up to show a long task in a short clip.",
             Combo(Speeds.Select(v => (v, X(v) + (v == 1 ? " (normal)" : ""))), gif.Speed, v => gif.Speed = v));
@@ -218,7 +218,7 @@ internal sealed class ExportDialog : Window
         var limit = new SizeLimitBox(SizeLimitBox.GifPresetsMB, gif.TargetMB, true, 0.1, 230);
         limit.Changed += v => { gif.TargetMB = v; Refresh(); };
         Row("File size limit", "For upload limits. If it comes out bigger, it is made again with dithering off, then a lower frame rate (down to 8), " +
-                               "then fewer colours, and only then a narrower picture.", limit);
+                               "then fewer colors, and only then a narrower picture.", limit);
     }
 
     // ------------------------------------------------------------------ WebM
@@ -304,7 +304,7 @@ internal sealed class ExportDialog : Window
         {
             var (w, h) = GifExport.OutputSize(info.Width, info.Height, gif.Width);
             estimate.Text = $"{Seconds(gif.Speed):0.0} s of GIF at {w} × {h}. " + (gif.TargetMB > 0
-                ? $"Kept under {SizeText.Mb(gif.TargetMB)}: the frame rate, colours and (last) the width are lowered if it comes out bigger."
+                ? $"Kept under {SizeText.Mb(gif.TargetMB)}: the frame rate, colors and (last) the width are lowered if it comes out bigger."
                 : "The size depends on how much moves: still screens make tiny GIFs.");
             save.IsEnabled = running == null;
             return;
@@ -343,7 +343,7 @@ internal sealed class ExportDialog : Window
         Directory.CreateDirectory(S.VideoFolder);
         var dlg = new Microsoft.Win32.SaveFileDialog
         {
-            Title = Title, InitialDirectory = S.VideoFolder, FileName = Output.MakeName(S.FileNamePattern, "Recording", title, ext),
+            Title = Title, InitialDirectory = S.VideoFolder, FileName = Output.MakeName(S, "Recording", title, ext),
             Filter = kind == ExportKind.Gif ? "Animated GIF|*.gif" : "WebM video|*.webm", DefaultExt = ext, AddExtension = true,
         };
         if (dlg.ShowDialog(this) != true) return;
@@ -365,7 +365,7 @@ internal sealed class ExportDialog : Window
                 var r = await GifExport.RunToFitAsync(source, dlg.FileName, start, end, gif, Progress, msg => Dispatcher.BeginInvoke(() => status.Text = msg), ct);
                 var (w0, h0) = GifExport.OutputSize(info.Width, info.Height, gif.Width);
                 note = (w0 != r.Width ? $"{r.Width} × {r.Height}, " : "") + (r.Fps != gif.Fps ? $"{r.Fps} fps, " : "") +
-                       (r.Colors != gif.Colors ? $"{r.Colors} colours, " : "") + SizeText.Bytes(r.Bytes);
+                       (r.Colors != gif.Colors ? $"{r.Colors} colors, " : "") + SizeText.Bytes(r.Bytes);
                 note = (r.Fits ? $"Under {SizeText.Mb(gif.TargetMB)}: " : $"Couldn't get under {SizeText.Mb(gif.TargetMB)}: ") + note;
                 if (!r.Fits)
                     MessageBox.Show(this, $"Saved, but it came out at {SizeText.Bytes(r.Bytes)}: this part doesn't fit in {SizeText.Mb(gif.TargetMB)} as a GIF. " +

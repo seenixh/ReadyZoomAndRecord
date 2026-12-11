@@ -436,7 +436,7 @@ internal sealed class StillZoomWindow : Window
         try
         {
             if (Output.Limit(S) > 0) ShowOsd($"Saving under {SizeText.Kb(S.CaptureMaxKB)}…", 3);
-            var saved = await Output.SaveAsync(RenderView(), S, "Zoom", null);
+            var saved = await Output.SaveAsync(RenderView(), S, "Zoom", null, mayAsk: false);
             ShowOsd($"Saved {System.IO.Path.GetFileName(saved.Path)}" + (saved.Note != null ? "  ·  " + saved.Note : ""), 2.2);
         }
         catch (Exception ex) { Log.Error("quick save", ex); ShowOsd("Could not save: " + ex.Message, 2.5); }
@@ -449,7 +449,7 @@ internal sealed class StillZoomWindow : Window
         Unconfine();
         try
         {
-            var saved = await Output.SaveAsAsync(bmp, S, "Zoom", null, this);
+            var saved = await Output.SaveAsAsync(bmp, S, "Zoom", null, this, mayAsk: false);
             if (saved != null) ShowOsd($"Saved {System.IO.Path.GetFileName(saved.Path)}" + (saved.Note != null ? "  ·  " + saved.Note : ""), 2.2);
         }
         catch (Exception ex) { Log.Error("save as", ex); ShowOsd("Could not save: " + ex.Message, 2.5); }

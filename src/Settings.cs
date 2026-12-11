@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -12,9 +13,17 @@ internal enum ColorFilter { None, Inverted, Grayscale }
 internal enum WheelModifier { CtrlAlt, CtrlShift, Ctrl, Off }
 internal enum Renderer { Gpu, Cpu }
 internal enum GpuChoice { Auto, PowerSaving, HighPerformance }
-internal enum DrawTool { Pen, Highlighter, Line, Arrow, Rectangle, Ellipse, Text, Pixelate, Eraser, Select, Cutout }
+internal enum DrawTool { Pen, Highlighter, Line, Arrow, Rectangle, Ellipse, Text, Pixelate, Eraser, Select, Cutout, Counter, Bubble, Crop, Emoji }
 internal enum ImageFormat { Png, Jpeg, Bmp, Tiff, Gif }
-internal enum AfterCapture { ShowMenu, Save, Copy, SaveAndCopy }
+internal enum AfterCapture { ShowMenu, Save, Copy, SaveAndCopy, Edit }
+internal enum WindowCapture { Auto, Screen, WindowOnly }
+internal enum SubFolders { None, Day, Month, Year }
+internal enum PrintTurn { Page, Picture, None }      // settings version 5 only
+internal enum PrintPage { Auto, Portrait, Landscape }
+internal enum PrintColors { Full, [JsonStringEnumMemberName("Grey")] Gray, BlackWhite }   // saved names stay as they were
+internal enum PrintScale { Fit, Percent, Size }
+internal enum PrintSide { Width, Height }
+internal enum PrintUnit { Inches, [JsonStringEnumMemberName("Centimetres")] Centimeters, [JsonStringEnumMemberName("Millimetres")] Millimeters }
 internal enum RecordQuality { Standard, High, Maximum }
 
 /// <summary>The drawing tools' options (still zoom, draw on screen and the capture editor share them).</summary>
@@ -23,8 +32,10 @@ internal sealed class DrawOptions
     public string PenFill { get; set; } = "";           // "#AARRGGBB"; empty = no fill
     public string ShapeFill { get; set; } = "";         // rectangles and ellipses
     public double HighlightOpacity { get; set; } = 0.5;
-    public string Font { get; set; } = "Segoe UI";
-    public double TextSize { get; set; } = 22;          // on-screen pixels when typed
+    public string Font { get; set; } = "Arial";
+    public double TextPoints { get; set; } = 12;        // text size in points, as in Word (12 pt = 16 screen pixels at 100 %)
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public double TextSize { get; set; }                // before settings version 5: the size in screen pixels
     public bool Bold { get; set; } = true;
     public bool Italic { get; set; }
     public bool Underline { get; set; }
@@ -32,23 +43,44 @@ internal sealed class DrawOptions
     public bool Numbers { get; set; }                   // numbered lines (not together with bullets)
     public bool TextShadow { get; set; } = true;
     public string TextBackground { get; set; } = "";
+    public string BubbleFill { get; set; } = "#FFFFFFFF";   // inside speech bubbles; empty = none
     public int PixelLevel { get; set; } = 1;            // 0 light … 3 very heavy
     public bool CutFreehand { get; set; }
     public bool CutBorder { get; set; } = true;
     public bool CutShadow { get; set; } = true;
     public List<string> CustomColors { get; set; } = new();
+    public List<string> HiddenColors { get; set; } = new();   // standard colors taken off the bar ("#RRGGBB")
+    public string Emoji { get; set; } = "😀";                 // the emoji tool's emoji
+    public double EmojiSize { get; set; } = 64;              // a new emoji's size on screen, in pixels
+    public double StampSize { get; set; } = 64;              // a new rubber stamp's height on screen, in pixels
 
     public void Normalize()
     {
-        PenFill ??= ""; ShapeFill ??= ""; TextBackground ??= "";
-        if (string.IsNullOrWhiteSpace(Font)) Font = "Segoe UI";
+        PenFill ??= ""; ShapeFill ??= ""; TextBackground ??= ""; BubbleFill ??= "";
+        if (string.IsNullOrWhiteSpace(Font)) Font = "Arial";
         HighlightOpacity = double.IsNaN(HighlightOpacity) ? 0.5 : Math.Clamp(HighlightOpacity, 0.05, 1);
-        TextSize = double.IsNaN(TextSize) ? 22 : Math.Clamp(TextSize, 6, 200);
+        TextPoints = double.IsNaN(TextPoints) ? 12 : Math.Clamp(TextPoints, 5, 150);
         PixelLevel = Math.Clamp(PixelLevel, 0, 3);
         if (Bullets) Numbers = false;
         CustomColors ??= new();
         CustomColors.RemoveAll(string.IsNullOrWhiteSpace);
+        HiddenColors ??= new();
+        HiddenColors.RemoveAll(string.IsNullOrWhiteSpace);
+        if (string.IsNullOrEmpty(Emoji) || !EmojiArt.Known(Emoji)) Emoji = "😀";
+        EmojiSize = double.IsFinite(EmojiSize) ? Math.Clamp(EmojiSize, 16, 512) : 64;
+        StampSize = double.IsFinite(StampSize) ? Math.Clamp(StampSize, 16, 512) : 64;
         if (CustomColors.Count > 12) CustomColors.RemoveRange(0, CustomColors.Count - 12);
+    }
+
+    /// <summary>
+    /// Settings version 5: text sizes are in points, and new text starts in Arial 12 (asked for in Dec 2026). The old
+    /// defaults (Segoe UI, 22 pixels) become the new ones; a size that was changed keeps its look.
+    /// </summary>
+    public void UpgradeText()
+    {
+        if (Font == "Segoe UI") Font = "Arial";
+        if (TextSize > 0) TextPoints = Math.Abs(TextSize - 22) < 0.01 ? 12 : Math.Round(TextSize * 0.75);
+        TextSize = 0;
     }
 }
 
@@ -63,7 +95,7 @@ internal sealed class EditorApp
 internal sealed class AppSettings
 {
     public int SettingsVersion { get; set; } = CurrentVersion;
-    const int CurrentVersion = 4;
+    const int CurrentVersion = 6;
 
     // ---- Still zoom (mode 1) ----
     public double StillMaxZoom { get; set; } = StillCeiling;
@@ -80,6 +112,7 @@ internal sealed class AppSettings
     public string PenColor { get; set; } = "#FFE53935";
     public double PenSize { get; set; } = 5;
     public DrawOptions Draw { get; set; } = new();
+    public bool WheelZoom { get; set; } = true;             // the picture editor: the mouse wheel zooms (Shift+wheel scrolls)
 
     // ---- Live zoom (mode 2) ----
     public double LiveStartZoom { get; set; } = 2.0;
@@ -105,11 +138,42 @@ internal sealed class AppSettings
     public bool CaptureCursor { get; set; } = false;
     public int CaptureDelay { get; set; } = 0;
     public bool CaptureMagnifier { get; set; } = true;
+    public bool CaptureSound { get; set; } = false;          // a camera click when a picture is taken
+    public bool ShowNotifications { get; set; } = true;      // "Saved" and "Copied" messages (problems always show)
+    public bool WindowShortcutActive { get; set; } = false;  // the window shortcut takes the active window instead of asking for a click
+    public WindowCapture WindowCapture { get; set; } = WindowCapture.Auto;
+    public bool CopyPathAfterSave { get; set; } = false;
+    public bool AskQuality { get; set; } = false;            // ask for the JPEG quality / 256 colors each time a picture is saved
+    public bool Reduce256 { get; set; } = false;             // PNG, BMP and TIFF files with at most 256 colors
+    public string FileDateStyle { get; set; } = "yyyy-MM-dd";
+    public string FileTimeStyle { get; set; } = "HH.mm.ss";
+    public SubFolders FileFolders { get; set; } = SubFolders.None;
+    public int FileNumber { get; set; } = 1;                 // the next {number}
     public int[]? LastRegion { get; set; }
     public bool ScrollToTopFirst { get; set; } = true;
     public int ScrollMaxHeight { get; set; } = 30000;
     public List<EditorApp> CustomEditors { get; set; } = new();
     public List<string> HiddenEditors { get; set; } = new();
+
+    // ---- Printing ----
+    public bool PrintShrink { get; set; } = true;
+    public bool PrintEnlarge { get; set; } = false;
+    public PrintPage PrintPage { get; set; } = PrintPage.Auto;
+    public bool PrintRotate { get; set; } = false;          // turn the picture when it suits the page the other way
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PrintTurn? PrintTurn { get; set; }                // version 5's single choice, read once and replaced
+    public string PrintPrinter { get; set; } = "";          // the printer last used in the print window
+    public bool PrintCenter { get; set; } = true;
+    public bool PrintDateTime { get; set; } = false;
+    public PrintColors PrintColors { get; set; } = PrintColors.Full;
+    public bool PrintInvert { get; set; } = false;
+    public bool PrintAsk { get; set; } = true;               // the print window (printer, options, preview) each time
+    public int PrintMargin { get; set; } = 36;               // 1/96 inch: 36 is about 1 cm
+    public PrintScale PrintScale { get; set; } = PrintScale.Fit;
+    public int PrintPercent { get; set; } = 50;              // of the size "fit to the page" gives
+    public PrintSide PrintSizeSide { get; set; } = PrintSide.Width;
+    public double PrintSizeInches { get; set; } = 4;         // the set width (or height), kept in inches
+    public PrintUnit PrintUnit { get; set; } = RegionInfo.CurrentRegion.IsMetric ? PrintUnit.Centimeters : PrintUnit.Inches;
 
     // ---- Screen recording ----
     public string VideoFolder { get; set; } = DefaultVideoFolder;
@@ -216,6 +280,23 @@ internal sealed class AppSettings
             if (FileNamePattern == Rename.OldName + " {date} {time}") FileNamePattern = "Ready Zoom and Record {date} {time}";
             SettingsVersion = 4;
         }
+        Draw ??= new();
+        if (SettingsVersion < 5)
+        {
+            Draw.UpgradeText();
+            SettingsVersion = 5;
+        }
+        if (SettingsVersion < 6)
+        {
+            // Settings version 6: Print shows the app's own print window each time (asked for in Dec 2026, as
+            // Greenshot does), and "turn the page / the picture" became an orientation plus a rotate option.
+            PrintAsk = true;
+            if (PrintTurn == ReadyZoom.PrintTurn.Picture) { PrintPage = PrintPage.Portrait; PrintRotate = true; }
+            else if (PrintTurn == ReadyZoom.PrintTurn.None) PrintPage = PrintPage.Portrait;
+            SettingsVersion = 6;
+        }
+        PrintTurn = null;
+        PrintPrinter ??= "";
         StillMaxZoom = Clamp(StillMaxZoom, MinZoom, StillCeiling);
         StillStartZoom = Clamp(StillStartZoom, MinZoom, StillMaxZoom);
         StillZoomStep = Clamp(StillZoomStep, 0.05, 1.0);
@@ -233,6 +314,12 @@ internal sealed class AppSettings
         VideoMaxMB = VideoMaxMB <= 0 ? 0 : Clamp(VideoMaxMB, 0.5, 100000);
         GifTargetMB = GifTargetMB <= 0 ? 0 : Clamp(GifTargetMB, 0.1, 4096);
         CaptureDelay = (int)Clamp(CaptureDelay, 0, 30);
+        if (!Output.DateStyles.Contains(FileDateStyle)) FileDateStyle = "yyyy-MM-dd";
+        if (!Output.TimeStyles.Contains(FileTimeStyle)) FileTimeStyle = "HH.mm.ss";
+        FileNumber = (int)Clamp(FileNumber, 1, 999999);
+        PrintMargin = (int)Clamp(PrintMargin, 0, 96);
+        PrintPercent = (int)Clamp(PrintPercent, PrintLayout.MinPercent, PrintLayout.MaxPercent);
+        PrintSizeInches = double.IsFinite(PrintSizeInches) ? Clamp(PrintSizeInches, PrintLayout.MinInches, PrintLayout.MaxInches) : 4;
         ScrollMaxHeight = (int)Clamp(ScrollMaxHeight, 2000, 60000);
         RecordFps = RecordFps >= 45 ? 60 : 30;
         if (LastRegion is { Length: not 4 }) LastRegion = null;

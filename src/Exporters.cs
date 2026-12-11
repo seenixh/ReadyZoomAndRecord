@@ -80,7 +80,7 @@ internal static class GifExport
 
     /// <summary>
     /// Makes the GIF, then while it is over the size limit makes it again with less: dithering off, a lower frame rate
-    /// (down to 8 fps), fewer colours (down to 64) and only then a narrower picture. Each try aims from the last size.
+    /// (down to 8 fps), fewer colors (down to 64) and only then a narrower picture. Each try aims from the last size.
     /// </summary>
     public static async Task<GifFitResult> RunToFitAsync(string src, string dst, TimeSpan start, TimeSpan end, GifOptions o,
                                                          Action<double>? progress, Action<string>? status, CancellationToken ct)
@@ -100,10 +100,10 @@ internal static class GifExport
             {
                 attempt++;
                 var (w, h) = OutputSize(srcW, srcH, opt.Width);
-                if (attempt > 1) status?.Invoke($"It came out at {SizeText.Bytes(size)}: trying {w} × {h}, {opt.Fps} fps, {opt.Colors} colours (try {attempt})…");
+                if (attempt > 1) status?.Invoke($"It came out at {SizeText.Bytes(size)}: trying {w} × {h}, {opt.Fps} fps, {opt.Colors} colors (try {attempt})…");
                 frames = await RunAsync(src, tmp, start, end, opt, progress, ct);
                 size = new FileInfo(tmp).Length;
-                Log.Write($"GIF fit try {attempt}: {w}x{h} {opt.Fps}fps {opt.Colors} colours dither={opt.Dither} -> {size / 1024} KB (limit {(limit == long.MaxValue ? 0 : limit / 1024)} KB)");
+                Log.Write($"GIF fit try {attempt}: {w}x{h} {opt.Fps}fps {opt.Colors} colors dither={opt.Dither} -> {size / 1024} KB (limit {(limit == long.MaxValue ? 0 : limit / 1024)} KB)");
                 if (size <= limit || attempt >= MaxAttempts) break;
                 double need = limit * 0.92 / size;
                 var before = (opt.Dither, opt.Fps, opt.Colors, w);

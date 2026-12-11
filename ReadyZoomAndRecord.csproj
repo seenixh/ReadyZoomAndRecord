@@ -23,7 +23,7 @@
     <Copyright>seenixh</Copyright>
     <AssemblyTitle>Ready Zoom and Record</AssemblyTitle>
     <Description>Screen zoom, capture, recording and drawing for Windows</Description>
-    <Version>1.2.0</Version>
+    <Version>1.4.0</Version>
 
     <!-- The Magnification API is not available to 32-bit processes on 64-bit Windows. -->
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>

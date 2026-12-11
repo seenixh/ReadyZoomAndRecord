@@ -246,7 +246,7 @@ internal sealed class App : Application
             Updates.Restore(exe);
             return "The new version couldn't be started (" + ex.Message + "), so nothing was changed.";
         }
-        ExitApp();
+        ExitNow();          // open pictures were asked about first (by hand), or none are open (automatically)
         return null;
     }
 
@@ -335,7 +335,7 @@ internal sealed class App : Application
             Reg(HK_OUT, nameof(s.HotkeyZoomOut), "zoom out", s.HotkeyZoomOut, true, () => ZoomStep(-1));
             Reg(HK_REGION, nameof(s.HotkeyRegion), "region capture", s.HotkeyRegion, false, CaptureRegion);
             Reg(HK_FULL, nameof(s.HotkeyFullScreen), "full-screen capture", s.HotkeyFullScreen, false, CaptureFullScreen);
-            Reg(HK_WINDOW, nameof(s.HotkeyWindow), "window capture", s.HotkeyWindow, false, CaptureWindow);
+            Reg(HK_WINDOW, nameof(s.HotkeyWindow), "window capture", s.HotkeyWindow, false, () => CaptureWindow(true));
             Reg(HK_LIST, nameof(s.HotkeyWindowList), "the window list", s.HotkeyWindowList, false, () => TrayMenu.Toggle(this, true));
             Reg(HK_LAST, nameof(s.HotkeyLastRegion), "last region", s.HotkeyLastRegion, false, CaptureLastRegion);
             Reg(HK_SCROLL, nameof(s.HotkeyScroll), "scrolling capture", s.HotkeyScroll, false, () => CaptureScrolling(false));
@@ -531,8 +531,33 @@ internal sealed class App : Application
         var r = ScreenGrab.Intersect(pick.Rect, vr);
         if (ScreenGrab.IsEmpty(r)) return;
         if (pick.Window == IntPtr.Zero) { Settings.LastRegion = new[] { r.Left, r.Top, r.Right, r.Bottom }; SaveSoon(); }
-        HandleCapture(frozen.Crop(r.Left - vr.Left, r.Top - vr.Top, r.Width, r.Height), pick.Window != IntPtr.Zero ? "Window" : "Region", pick.Title);
+        var bmp = pick.Window != IntPtr.Zero ? await WindowOnly(pick.Window) : null;
+        HandleCapture(bmp ?? frozen.Crop(r.Left - vr.Left, r.Top - vr.Top, r.Width, r.Height), pick.Window != IntPtr.Zero ? "Window" : "Region", pick.Title);
     });
+
+    /// <summary>
+    /// The window's own pixels, even where something covers it, when Settings › Capture › Window pictures asks for
+    /// that; otherwise (or when Windows can't) null, and the picture comes from the screen as it looked.
+    /// </summary>
+    async Task<BitmapSource?> WindowOnly(IntPtr hwnd)
+    {
+        if (Settings.WindowCapture != WindowCapture.WindowOnly) return null;
+        try { return await ScreenGrab.WindowSnapshotAsync(hwnd, Settings.CaptureCursor); }
+        catch (Exception ex) { Log.Error("window snapshot", ex); return null; }
+    }
+
+    /// <summary>The window in front, when it is one worth capturing (not the desktop, the taskbar or this app's own).</summary>
+    static IntPtr ActiveWindow()
+    {
+        IntPtr h = GetForegroundWindow();
+        if (h == IntPtr.Zero || !IsWindowVisible(h) || IsIconic(h)) return IntPtr.Zero;
+        GetWindowThreadProcessId(h, out int pid);
+        if (pid == Environment.ProcessId) return IntPtr.Zero;
+        var cls = new System.Text.StringBuilder(64);
+        GetClassName(h, cls, cls.Capacity);
+        return cls.ToString() is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "Progman" or "WorkerW" or "NotifyIconOverflowWindow"
+            ? IntPtr.Zero : h;
+    }
 
     public void CaptureFullScreen() => RunCapture(() =>
     {
@@ -542,21 +567,43 @@ internal sealed class App : Application
         return Task.CompletedTask;
     });
 
-    public void CaptureWindow() => RunCapture(async () =>
+    /// <summary>
+    /// Click a window to capture it; from the shortcut, with "take the active window" on, the window in front straight
+    /// away (the window that was in front when the shortcut was pressed, so a delay doesn't change which).
+    /// </summary>
+    public void CaptureWindow(bool fromShortcut = false)
     {
-        var (frozen, vr) = Freeze();
-        var pick = await SelectionOverlay.PickAsync(this, PickMode.Window, frozen, vr);
-        if (pick == null) return;
-        var r = ScreenGrab.Intersect(pick.Rect, vr);
-        if (ScreenGrab.IsEmpty(r)) return;
-        HandleCapture(frozen.Crop(r.Left - vr.Left, r.Top - vr.Top, r.Width, r.Height), "Window", pick.Title);
-    });
+        IntPtr active = fromShortcut && Settings.WindowShortcutActive ? ActiveWindow() : IntPtr.Zero;
+        RunCapture(async () =>
+        {
+            if (active != IntPtr.Zero && IsWindow(active))
+            {
+                var bmp = await WindowOnly(active);
+                if (bmp == null)
+                {
+                    try { DwmFlush(); } catch { }
+                    var ar = ScreenGrab.Intersect(ScreenGrab.Bounds(active), ScreenGrab.VirtualScreen);
+                    if (ScreenGrab.IsEmpty(ar)) return;
+                    bmp = Capture.Screen(ar, Settings.CaptureCursor).Bitmap;
+                }
+                HandleCapture(bmp, "Window", ScreenGrab.Title(active));
+                return;
+            }
+            var (frozen, vr) = Freeze();
+            var pick = await SelectionOverlay.PickAsync(this, PickMode.Window, frozen, vr);
+            if (pick == null) return;
+            var r = ScreenGrab.Intersect(pick.Rect, vr);
+            if (ScreenGrab.IsEmpty(r)) return;
+            var own = pick.Window != IntPtr.Zero ? await WindowOnly(pick.Window) : null;
+            HandleCapture(own ?? frozen.Crop(r.Left - vr.Left, r.Top - vr.Top, r.Width, r.Height), "Window", pick.Title);
+        });
+    }
 
     public void CaptureWindowFromList(WindowInfo w) => RunCapture(async () =>
     {
         if (IsIconic(w.Hwnd)) { ShowWindow(w.Hwnd, SW_RESTORE); await Task.Delay(400); }
-        // The window's own pixels, even when other windows cover it.
-        var bmp = await ScreenGrab.WindowSnapshotAsync(w.Hwnd, Settings.CaptureCursor);
+        // The window's own pixels, even when other windows cover it (unless Settings says "as on screen").
+        var bmp = Settings.WindowCapture == WindowCapture.Screen ? null : await ScreenGrab.WindowSnapshotAsync(w.Hwnd, Settings.CaptureCursor);
         if (bmp == null)
         {
             SetForegroundWindow(w.Hwnd);
@@ -596,17 +643,24 @@ internal sealed class App : Application
     /// <summary>What happens to a fresh capture: the menu, or straight to file and/or clipboard (Settings › Capture).</summary>
     public void HandleCapture(BitmapSource bmp, string kind, string? title)
     {
+        if (Settings.CaptureSound) Shutter.Play();
         switch (Settings.AfterCapture)
         {
             case AfterCapture.Save:
-                _ = SaveCaptureAsync(bmp, kind, title);
+                _ = SaveCaptureAsync(bmp, kind, title, false);
                 break;
             case AfterCapture.Copy:
-                tray?.ShowTip("Copied", Output.CopyImage(bmp) ? $"{bmp.PixelWidth} × {bmp.PixelHeight} picture copied to the clipboard." : "The clipboard was busy.");
+                bool copied = Output.CopyImage(bmp);
+                if (!copied || Settings.ShowNotifications)
+                    tray?.ShowTip("Copied", copied ? $"{bmp.PixelWidth} × {bmp.PixelHeight} picture copied to the clipboard." : "The clipboard was busy.");
                 break;
             case AfterCapture.SaveAndCopy:
-                Output.CopyImage(bmp);
-                _ = SaveCaptureAsync(bmp, kind, title);
+                _ = SaveCaptureAsync(bmp, kind, title, true);
+                break;
+            case AfterCapture.Edit:
+                var editor = new ImageEditorWindow(this, bmp, standalone: true, kind: kind, windowTitle: title);
+                editor.Show();
+                editor.Activate();
                 break;
             default:
                 var w = new CaptureResultWindow(this, bmp, kind, title);
@@ -615,17 +669,31 @@ internal sealed class App : Application
         }
     }
 
-    async Task SaveCaptureAsync(BitmapSource bmp, string kind, string? title)
+    /// <summary>Saves a fresh capture; copyToo copies the picture once it is saved (so it, not the file's path, ends up on the clipboard).</summary>
+    async Task SaveCaptureAsync(BitmapSource bmp, string kind, string? title, bool copyToo)
     {
-        try { NotifySaved(await Output.SaveAsync(bmp, Settings, kind, title)); }
+        try
+        {
+            var saved = await Output.SaveAsync(bmp, Settings, kind, title);
+            if (copyToo) Output.CopyImage(bmp);
+            NotifySaved(copyToo ? saved with { PathCopied = false } : saved);
+        }
+        catch (OperationCanceledException) { if (copyToo) Output.CopyImage(bmp); }
         catch (Exception ex) { Log.Error("save capture", ex); tray?.ShowTip("Couldn't save", ex.Message); }
     }
 
-    public void NotifySaved(SavedPicture saved) => NotifySaved(saved.Path, saved.Note);
+    public void NotifySaved(SavedPicture saved) =>
+        NotifySaved(saved.Path, saved.PathCopied ? (saved.Note != null ? saved.Note + "\n" : "") + "Its path is on the clipboard." : saved.Note);
 
-    /// <summary>The "Saved" message; <paramref name="note"/> is an extra line (what a size limit changed, for example).</summary>
-    public void NotifySaved(string path, string? note = null) =>
+    /// <summary>
+    /// The "Saved" message (unless Settings › Capture turns these off); <paramref name="note"/> is an extra line (what a
+    /// size limit changed, for example).
+    /// </summary>
+    public void NotifySaved(string path, string? note = null)
+    {
+        if (!Settings.ShowNotifications) return;
         tray?.ShowTip("Saved", $"{Path.GetFileName(path)}\n{(note != null ? note + "\n" : "")}Click to show it in its folder.", () => ShowInFolder(path));
+    }
 
     public static void ShowInFolder(string path)
     {
@@ -735,7 +803,7 @@ internal sealed class App : Application
         else
         {
             Directory.CreateDirectory(s.VideoFolder);
-            string dest = Path.Combine(s.VideoFolder, Output.MakeName(s.FileNamePattern, "Recording", title, ".mp4"));
+            string dest = Path.Combine(s.VideoFolder, Output.TakeName(s, "Recording", title, ".mp4"));
             for (int n = 2; File.Exists(dest); n++) dest = Path.Combine(s.VideoFolder, Path.GetFileNameWithoutExtension(dest) + $" ({n}).mp4");
             long limit = s.VideoMaxMB > 0 ? (long)(s.VideoMaxMB * 1048576) : 0;
             if (limit > 0 && new FileInfo(rec.FilePath).Length > limit)
@@ -845,7 +913,37 @@ internal sealed class App : Application
         catch (Exception ex) { Log.Error("restart", ex); }
     }
 
-    public void ExitApp()
+    bool askingToClose;
+
+    /// <summary>
+    /// Before the app closes: each editor with a picture that would be lost (never saved or changed since, or a drawing not
+    /// yet handed back to the capture menu) asks whether to save it. Yes saves it, No lets it go, Cancel keeps the app open.
+    /// False when the user kept the app open, or a picture couldn't be saved.
+    /// </summary>
+    public async Task<bool> ReadyToClose()
+    {
+        if (askingToClose) return false;
+        askingToClose = true;
+        try
+        {
+            foreach (var ed in Windows.OfType<ImageEditorWindow>().ToList())
+                if (ed.HasUnsavedWork() && !await ed.AskBeforeAppCloses()) return false;
+            return true;
+        }
+        catch (Exception ex) { Log.Error("asking before exit", ex); return false; }
+        finally { askingToClose = false; }
+    }
+
+    /// <summary>Exit (the tray, Settings, the capture menu, or --exit from the installer): asks about unsaved pictures first.</summary>
+    public async void ExitApp()
+    {
+        if (Exiting || askingToClose) return;       // a second request while the question is up waits for its answer
+        if (!await ReadyToClose()) return;
+        ExitNow();
+    }
+
+    /// <summary>Closes the app. Open editors close without asking, so their pictures must have been asked about already.</summary>
+    void ExitNow()
     {
         if (Exiting) return;
         if (recorder != null)

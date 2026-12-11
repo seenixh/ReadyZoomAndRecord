@@ -35,7 +35,7 @@ internal static class ScrollCapture
             {
                 progress.Set("Going to the top…");
                 Capture? before = null;
-                for (int i = 0; i < 80 && !Cancelled(); i++)
+                for (int i = 0; i < 80 && !Canceled(); i++)
                 {
                     Wheel(15);
                     await Task.Delay(30);
@@ -51,7 +51,7 @@ internal static class ScrollCapture
             var first = await Settle(area);
             st.Add(first);
             int notches = 3, still = 0;
-            while (!Cancelled() && st.Height < maxHeight && st.Frames < 400)
+            while (!Canceled() && st.Height < maxHeight && st.Frames < 400)
             {
                 progress.Set($"Scrolling…  {st.Frames} screens  ·  {st.Height:N0} px  ·  Esc or right-click to stop");
                 Wheel(-notches);
@@ -77,7 +77,7 @@ internal static class ScrollCapture
         }
     }
 
-    static bool Cancelled() => KeyDown(VK_ESCAPE) || KeyDown(VK_RBUTTON);
+    static bool Canceled() => KeyDown(VK_ESCAPE) || KeyDown(VK_RBUTTON);
 
     static void Wheel(int notches) => mouse_event(MOUSEEVENTF_WHEEL, 0, 0, notches * 120, UIntPtr.Zero);
 

@@ -7,8 +7,8 @@ namespace ReadyZoom;
 
 /// <summary>
 /// Writes animated GIFs. Each frame stores only the rectangle that changed since the previous one (unchanged
-/// pixels inside it are transparent), so screen recordings stay small. Frames with 255 colours or fewer keep their
-/// exact colours; busier frames get a median-cut palette, optionally with Floyd–Steinberg dithering.
+/// pixels inside it are transparent), so screen recordings stay small. Frames with 255 colors or fewer keep their
+/// exact colors; busier frames get a median-cut palette, optionally with Floyd–Steinberg dithering.
 /// Pixels are 0x00RRGGBB.
 /// </summary>
 internal sealed class GifEncoder : IDisposable
@@ -29,7 +29,7 @@ internal sealed class GifEncoder : IDisposable
         var hdr = new BinaryWriter(s);
         hdr.Write("GIF89a"u8.ToArray());
         hdr.Write((ushort)w); hdr.Write((ushort)h);
-        hdr.Write((byte)0x70);                // no global colour table, 8-bit colour resolution
+        hdr.Write((byte)0x70);                // no global color table, 8-bit color resolution
         hdr.Write((byte)0); hdr.Write((byte)0);
         if (loop)
         {
@@ -101,7 +101,7 @@ internal sealed class GifEncoder : IDisposable
         int transparent = partial ? 0 : -1;          // index 0 is "unchanged" when the frame is partial
         int room = maxColors - (partial ? 1 : 0);
 
-        // The colours in the changed area.
+        // The colors in the changed area.
         var exact = new Dictionary<uint, int>();
         bool fits = true;
         for (int y = ry; y < ry + rh && fits; y++)
@@ -170,7 +170,7 @@ internal sealed class GifEncoder : IDisposable
             if (diffuse) { (errCur, errNext) = (errNext, errCur); Array.Clear(errNext!); }
         }
 
-        // Colour table: the smallest power of two that holds everything.
+        // Color table: the smallest power of two that holds everything.
         int used = palette.Length + offset;
         int bits = 1;
         while ((1 << bits) < used) bits++;
@@ -181,7 +181,7 @@ internal sealed class GifEncoder : IDisposable
         ms.WriteByte(0x2C);
         ms.Write(BitConverter.GetBytes((ushort)rx)); ms.Write(BitConverter.GetBytes((ushort)ry));
         ms.Write(BitConverter.GetBytes((ushort)rw)); ms.Write(BitConverter.GetBytes((ushort)rh));
-        ms.WriteByte((byte)(0x80 | (bits - 1)));     // local colour table
+        ms.WriteByte((byte)(0x80 | (bits - 1)));     // local color table
         for (int k = 0; k < tableSize; k++)
         {
             uint c = k >= offset && k - offset < palette.Length ? palette[k - offset] : 0;
@@ -201,7 +201,7 @@ internal sealed class GifEncoder : IDisposable
 
     static int Nearest(uint[] palette, int r, int g, int b, bool partial) => Quantizer.Nearest(palette, r, g, b) + (partial ? 1 : 0);
 
-    /// <summary>Median cut on a 15-bit colour histogram of the changed area.</summary>
+    /// <summary>Median cut on a 15-bit color histogram of the changed area.</summary>
     uint[] MedianCut(uint[] px, int rx, int ry, int rw, int rh, bool partial, int colors)
     {
         var count = new int[32768];
@@ -268,10 +268,10 @@ internal sealed class GifEncoder : IDisposable
     }
 }
 
-/// <summary>Picks up to 256 colours for a picture (median cut) and finds the nearest one. Pixels are 0x00RRGGBB.</summary>
+/// <summary>Picks up to 256 colors for a picture (median cut) and finds the nearest one. Pixels are 0x00RRGGBB.</summary>
 internal static class Quantizer
 {
-    /// <summary>Adds a pixel to a 15-bit colour histogram (count[32768], sum[32768 × 3]).</summary>
+    /// <summary>Adds a pixel to a 15-bit color histogram (count[32768], sum[32768 × 3]).</summary>
     public static void Count(uint c, int[] count, long[] sum)
     {
         int r = (int)(c >> 16) & 255, g = (int)(c >> 8) & 255, b = (int)c & 255;
@@ -287,7 +287,7 @@ internal static class Quantizer
         {
             uint p = palette[k];
             int dr = r - (int)(p >> 16 & 255), dg = g - (int)(p >> 8 & 255), db = b - (int)(p & 255);
-            int d = dr * dr * 3 + dg * dg * 4 + db * db * 2;      // a little nearer to how eyes weigh colours
+            int d = dr * dr * 3 + dg * dg * 4 + db * db * 2;      // a little nearer to how eyes weigh colors
             if (d < bestD) { bestD = d; best = k; }
         }
         return best;

@@ -41,6 +41,7 @@ internal sealed class SettingsWindow : Window
             ("Still zoom", "", BuildStill),
             ("Live zoom", "", BuildLive),
             ("Capture", "", BuildCapture),
+            ("Printing", "\uE749", BuildPrinting),
             ("Recording", "", BuildRecording),
             ("Shortcuts", "", BuildShortcuts),
             ("Graphics", "", BuildGraphics),
@@ -147,6 +148,7 @@ internal sealed class SettingsWindow : Window
     void ShowPage()
     {
         hotkeyRefreshers.Clear();
+        nameExample = null;
         onUpdateFound = null;
         int i = Math.Max(0, nav.SelectedIndex);
         scroller.Content = pages[i].build();
@@ -384,35 +386,60 @@ internal sealed class SettingsWindow : Window
     {
         var p = Page("Screen capture", $"Click the tray icon (or press {Key(S.HotkeyCaptureMenu)}) for every kind of capture. Afterwards a menu offers save, save as, copy, print, draw on it, open in another app, copy the text and pin to screen.");
 
-        var pattern = new TextBox { Text = S.FileNamePattern, Width = 260 };
-        var preview = Secondary(new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) });
-        void UpdatePreview() => preview.Text = "Example: " + Output.MakeName(S.FileNamePattern, "Region", "Notepad", Output.Extension(S.CaptureFormat)) +
-                                               "   ·   {date} {time} {type} {window} {computer}";
-        pattern.TextChanged += (_, _) => { S.FileNamePattern = pattern.Text; UpdatePreview(); app.Changed(); };
-        UpdatePreview();
-
         p.Children.Add(Heading("Saving"));
         p.Children.Add(Card(
             FolderRow("Captures folder", "Save puts pictures here (still zoom's Ctrl+S too).", () => S.SaveFolder, v => S.SaveFolder = v),
+            Combo("Sort into folders", "Folders inside the captures folder, made as they are needed. Save as… starts in the same one.",
+                new[] { (SubFolders.None, "No, all in one folder"), (SubFolders.Day, $"A folder for each day ({DateTime.Now:yyyy-MM-dd})"),
+                        (SubFolders.Month, $"A folder for each month ({DateTime.Now:yyyy-MM})"), (SubFolders.Year, $"A folder for each year ({DateTime.Now:yyyy})") },
+                () => S.FileFolders, v => S.FileFolders = v, () => { app.Changed(); nameExample?.Invoke(); }),
             Combo("File type", "PNG keeps every pixel exact; JPEG makes smaller files for photos.",
                 new[] { (ImageFormat.Png, "PNG"), (ImageFormat.Jpeg, "JPEG"), (ImageFormat.Bmp, "BMP"), (ImageFormat.Tiff, "TIFF"), (ImageFormat.Gif, "GIF") },
-                () => S.CaptureFormat, v => S.CaptureFormat = v, () => { app.Changed(); UpdatePreview(); }),
+                () => S.CaptureFormat, v => S.CaptureFormat = v, () => { app.Changed(); nameExample?.Invoke(); }),
             SliderRow("JPEG quality", "Only used for JPEG files.", 30, 100, 1, () => S.JpegQuality, v => S.JpegQuality = (int)v, v => $"{v:0}", out _),
-            Row("Keep files under", "Bigger pictures are made to fit at full size first (lower JPEG quality, down to 40, or 256 colours for PNG, TIFF, BMP and GIF), and only made smaller when that isn't enough. Copy and Open in always use the full picture.",
+            Toggle("Use at most 256 colors", "For PNG, BMP and TIFF files (GIF always has 256). Much smaller files for screenshots of apps and text; photos and color gradients can look banded.",
+                () => S.Reduce256, v => S.Reduce256 = v),
+            Toggle("Ask for the quality each time", "Before each save, a small window offers the JPEG quality (or 256 colors) for that file and shows how big it will be.",
+                () => S.AskQuality, v => S.AskQuality = v),
+            Row("Keep files under", "Bigger pictures are made to fit at full size first (lower JPEG quality, down to 40, or 256 colors for PNG, TIFF, BMP and GIF), and only made smaller when that isn't enough. Copy and Open in always use the full picture.",
                 PictureLimit()),
-            Row("File name", null, pattern, preview),
+            Toggle("Copy the file's path after saving", "Ready to paste into a chat, an email or an upload box. With \"Save and copy\" below, the picture stays on the clipboard instead.",
+                () => S.CopyPathAfterSave, v => S.CopyPathAfterSave = v),
             Combo("After a capture", "What happens as soon as a picture is taken.",
-                new[] { (AfterCapture.ShowMenu, "Show the save menu"), (AfterCapture.Save, "Save it right away"), (AfterCapture.Copy, "Copy it to the clipboard"), (AfterCapture.SaveAndCopy, "Save and copy") },
+                new[] { (AfterCapture.ShowMenu, "Show the save menu"), (AfterCapture.Save, "Save it right away"), (AfterCapture.Copy, "Copy it to the clipboard"),
+                        (AfterCapture.SaveAndCopy, "Save and copy"), (AfterCapture.Edit, "Open it in the editor") },
                 () => S.AfterCapture, v => S.AfterCapture = v)));
+
+        p.Children.Add(Heading("File names"));
+        p.Children.Add(Card(NameEditor(),
+            Row("Date and time", "How {date} and {time} look in the name.", DateTimeStyles()),
+            NumberRow()));
 
         p.Children.Add(Heading("Taking pictures"));
         p.Children.Add(Card(
             Toggle("Include the mouse pointer", null, () => S.CaptureCursor, v => S.CaptureCursor = v),
+            Toggle("Play a camera sound", "A shutter click when a picture is taken.", () => S.CaptureSound, v => { S.CaptureSound = v; if (v) Shutter.Play(); }),
             Toggle("Magnifier while selecting", "A close-up of the pixels under the pointer, with its position and color.", () => S.CaptureMagnifier, v => S.CaptureMagnifier = v),
             Combo("Delay", "Wait before capturing, to open a menu or hover over something first.",
-                new[] { (0, "No delay"), (3, "3 seconds"), (5, "5 seconds"), (10, "10 seconds") }, () => S.CaptureDelay, v => S.CaptureDelay = v),
+                new[] { (0, "No delay"), (1, "1 second"), (2, "2 seconds"), (3, "3 seconds"), (5, "5 seconds"), (10, "10 seconds") }, () => S.CaptureDelay, v => S.CaptureDelay = v),
+            Toggle("Show a message after saving or copying", "A note by the clock with the file's name; click it to see the file in its folder. Problems are always shown.",
+                () => S.ShowNotifications, v => S.ShowNotifications = v),
             Toggle("Scrolling capture starts from the top", "Scrolls back to the top before capturing (always on for full web pages).", () => S.ScrollToTopFirst, v => S.ScrollToTopFirst = v),
             SliderRow("Longest scrolling capture", "Stops when the picture gets this tall.", 5000, 60000, 1000, () => S.ScrollMaxHeight, v => S.ScrollMaxHeight = (int)v, v => $"{v:N0} px", out _)));
+
+        p.Children.Add(Heading("The editor"));
+        p.Children.Add(Card(
+            Toggle("Zoom with the mouse wheel", "In the picture editor (Draw on it, and Open in › Ready Zoom and Record) the wheel zooms in and out around the pointer; Shift+wheel scrolls. Off: the wheel scrolls and Ctrl+wheel zooms. The mouse button by the zoom level in the editor turns it on and off too.",
+                () => S.WheelZoom, v => S.WheelZoom = v)));
+
+        p.Children.Add(Heading("Window captures"));
+        p.Children.Add(Card(
+            Combo("Window shortcut", $"What {Key(S.HotkeyWindow)} does. \"Capture a window\" in the tray menu always lets you click one.",
+                new[] { (false, "Click the window you want"), (true, "Take the window in front right away") },
+                () => S.WindowShortcutActive, v => S.WindowShortcutActive = v),
+            Combo("Window pictures", "Automatic: a clicked window as it looks on screen (with any menu open over it), and one from the window list on its own, even when covered. Just the window: never anything in front of it.",
+                new[] { (WindowCapture.Auto, "Automatic"), (WindowCapture.Screen, "As seen on screen"), (WindowCapture.WindowOnly, "Just the window, even when covered") },
+                () => S.WindowCapture, v => S.WindowCapture = v)));
 
         p.Children.Add(Heading("Open in"));
         var appsCard = new StackPanel();
@@ -460,12 +487,171 @@ internal sealed class SettingsWindow : Window
                 app.Changed();
                 FillApps();
             };
-            rows.Add(Row("Add your own", "Any program that opens pictures. Ticked apps appear in the Open in menu after a capture.", add));
+            rows.Add(Row("Add your own", "Any program that opens pictures. Checked apps appear in the Open in menu after a capture.", add));
             appsCard.Children.Add(Card(rows.ToArray()));
         }
         FillApps();
         p.Children.Add(appsCard);
         return p;
+    }
+
+    /// <summary>Updates the file name example (set while the Capture page is shown).</summary>
+    Action? nameExample;
+
+    static readonly string[] NamePresets =
+    {
+        "Ready Zoom and Record {date} {time}", "Screenshot {date} {time}", "{date} {time}", "{window} {date} {time}",
+        "{type} {date} {time}", "Capture {number}", "{date} {number}",
+    };
+
+    /// <summary>The file name: a ready-made one, or your own with buttons that add the parts that change.</summary>
+    FrameworkElement NameEditor()
+    {
+        var panel = new StackPanel { Margin = new Thickness(16, 12, 16, 14) };
+        panel.Children.Add(new TextBlock { Text = "File name", FontSize = 14 });
+        panel.Children.Add(Secondary(new TextBlock
+        {
+            Text = "Pick a ready-made name, or type your own. The buttons add the parts that change with each picture; anything else stays as you type it.",
+            FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 10),
+        }));
+        var presets = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+        var own = new ComboBoxItem { Content = "Your own (below)", Tag = "" };
+        string ext = Output.Extension(S.CaptureFormat);
+        foreach (var preset in NamePresets)
+            presets.Items.Add(new ComboBoxItem { Content = Output.MakeName(S, "Window", "Notepad", ext, preset), Tag = preset });
+        presets.Items.Add(own);
+        var pattern = new TextBox { Text = S.FileNamePattern, Margin = new Thickness(0, 8, 0, 0), FontFamily = new FontFamily("Cascadia Mono, Consolas") };
+        var chips = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+        var example = Secondary(new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) });
+        bool syncing = false;
+
+        void Sync()
+        {
+            syncing = true;
+            var match = presets.Items.OfType<ComboBoxItem>().FirstOrDefault(i => i != own && (string)i.Tag == S.FileNamePattern);
+            presets.SelectedItem = match ?? own;
+            syncing = false;
+            string e = Output.Extension(S.CaptureFormat);
+            string folder = Output.SaveFolder(S) == S.SaveFolder ? "" : Path.GetFileName(Output.SaveFolder(S)) + "\\";
+            example.Text = "For example:  " + folder + Output.MakeName(S, "Window", "Notepad", e) + "   ·   " + folder + Output.MakeName(S, "Region", null, e);
+        }
+        nameExample = Sync;
+        presets.SelectionChanged += (_, _) =>
+        {
+            if (syncing || presets.SelectedItem is not ComboBoxItem { Tag: string t } || t.Length == 0) return;
+            pattern.Text = t;      // TextChanged saves it
+        };
+        pattern.TextChanged += (_, _) =>
+        {
+            S.FileNamePattern = pattern.Text;
+            app.Changed();
+            Sync();
+        };
+        pattern.LostFocus += (_, _) => { if (string.IsNullOrWhiteSpace(pattern.Text)) pattern.Text = new AppSettings().FileNamePattern; };
+        foreach (var (token, label, tip) in Output.NameParts)
+        {
+            var b = new Button { Content = "+ " + label, ToolTip = $"{tip}. Adds {token}.", Margin = new Thickness(0, 4, 6, 0), Padding = new Thickness(10, 4, 10, 4), FontSize = 12 };
+            b.Click += (_, _) =>
+            {
+                int at = Math.Clamp(pattern.CaretIndex, 0, pattern.Text.Length);
+                string t = pattern.Text, ins = token;
+                if (at > 0 && t[at - 1] != ' ') ins = " " + ins;
+                if (at < t.Length && t[at] != ' ') ins += " ";
+                pattern.Text = t.Insert(at, ins);
+                pattern.Focus();
+                pattern.CaretIndex = at + ins.Length;
+            };
+            chips.Children.Add(b);
+        }
+        panel.Children.Add(presets);
+        panel.Children.Add(pattern);
+        panel.Children.Add(chips);
+        panel.Children.Add(example);
+        Sync();
+        return panel;
+    }
+
+    FrameworkElement DateTimeStyles()
+    {
+        var now = DateTime.Now;
+        string[] dateNotes = { "sorts in order", "day first", "month first", "no gaps", "month by name" };
+        var date = new ComboBox { Width = 200, Margin = new Thickness(0, 0, 8, 0) };
+        for (int i = 0; i < Output.DateStyles.Length; i++)
+        {
+            var item = new ComboBoxItem { Content = $"{now.ToString(Output.DateStyles[i])}  ({dateNotes[i]})", Tag = Output.DateStyles[i] };
+            date.Items.Add(item);
+            if (Output.DateStyles[i] == S.FileDateStyle) date.SelectedItem = item;
+        }
+        var time = new ComboBox { Width = 130 };
+        foreach (var st in Output.TimeStyles)
+        {
+            var item = new ComboBoxItem { Content = now.ToString(st), Tag = st };
+            time.Items.Add(item);
+            if (st == S.FileTimeStyle) time.SelectedItem = item;
+        }
+        date.SelectionChanged += (_, _) => { if (date.SelectedItem is ComboBoxItem { Tag: string v }) { S.FileDateStyle = v; app.Changed(); nameExample?.Invoke(); } };
+        time.SelectionChanged += (_, _) => { if (time.SelectedItem is ComboBoxItem { Tag: string v }) { S.FileTimeStyle = v; app.Changed(); nameExample?.Invoke(); } };
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        row.Children.Add(date);
+        row.Children.Add(time);
+        return row;
+    }
+
+    FrameworkElement NumberRow()
+    {
+        var value = new TextBlock { FontSize = 14, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0), MinWidth = 40, TextAlignment = TextAlignment.Right };
+        void Show() => value.Text = S.FileNumber.ToString("000");
+        Show();
+        var reset = new Button { Content = "Start again at 001" };
+        reset.Click += (_, _) => { S.FileNumber = 1; app.Changed(); Show(); nameExample?.Invoke(); };
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        row.Children.Add(value);
+        row.Children.Add(reset);
+        return Row("Next number", "What {number} gives the next file. It goes up by one with every picture or recording saved with a name that uses it.", row);
+    }
+
+    /// <summary>"Width / Height [4] [in]": with Size set to a width or height, the picture prints exactly that big.</summary>
+    FrameworkElement SetSizeRow()
+    {
+        var side = new ComboBox { Width = 96 };
+        foreach (var (v, text) in PrintLayout.SideChoices)
+        {
+            var item = new ComboBoxItem { Content = text, Tag = v };
+            side.Items.Add(item);
+            if (v == S.PrintSizeSide) side.SelectedItem = item;
+        }
+        var unit = new ComboBox { Width = 76, Margin = new Thickness(8, 0, 0, 0) };
+        foreach (var (v, text) in PrintLayout.UnitChoices)
+        {
+            var item = new ComboBoxItem { Content = text, Tag = v };
+            unit.Items.Add(item);
+            if (v == S.PrintUnit) unit.SelectedItem = item;
+        }
+        var box = new TextBox { Width = 72, Margin = new Thickness(8, 0, 0, 0), TextAlignment = TextAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center };
+        var note = Note();
+        bool busy = false;
+        void Show()
+        {
+            busy = true;
+            box.Text = PrintLayout.Length(S.PrintSizeInches, S.PrintUnit);
+            busy = false;
+            SetNote(note, null);
+        }
+        Show();
+        box.TextChanged += (_, _) =>
+        {
+            if (busy) return;
+            if (PrintLayout.TryLength(box.Text, S.PrintUnit, out double inches)) { S.PrintSizeInches = inches; app.Changed(); SetNote(note, null); }
+            else SetNote(note, $"Type a length from {PrintLayout.LengthRange(S.PrintUnit)}.");
+        };
+        box.LostFocus += (_, _) => Show();
+        side.SelectionChanged += (_, _) => { if (side.SelectedItem is ComboBoxItem { Tag: PrintSide v }) { S.PrintSizeSide = v; app.Changed(); } };
+        unit.SelectionChanged += (_, _) => { if (unit.SelectedItem is ComboBoxItem { Tag: PrintUnit v }) { S.PrintUnit = v; app.Changed(); Show(); } };
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        row.Children.Add(side);
+        row.Children.Add(box);
+        row.Children.Add(unit);
+        return Row("Set width or height", "With Size set to a width or height: the picture prints exactly this big, and the other side follows its shape. Bigger than the page: as big as fits.", row, note);
     }
 
     SizeLimitBox PictureLimit()
@@ -480,6 +666,57 @@ internal sealed class SettingsWindow : Window
         var box = new SizeLimitBox(SizeLimitBox.VideoPresetsMB, S.VideoMaxMB, true, 0.5);
         box.Changed += v => { S.VideoMaxMB = v; app.Changed(); };
         return box;
+    }
+
+    FrameworkElement BuildPrinting()
+    {
+        var p = Page("Printing", "How Print… lays out a picture: in the save menu after a capture (Ctrl+P) and in the editor. The print window shows the same options, with a preview.");
+        p.Children.Add(Heading("Page layout"));
+        FrameworkElement? shrinkRow = null, enlargeRow = null, percentRow = null, setSizeRow = null;
+        // Rows the chosen size doesn't use are switched off and dimmed (text doesn't gray out by itself).
+        static void Use(FrameworkElement? row, bool on)
+        {
+            if (row == null) return;
+            row.IsEnabled = on;
+            row.Opacity = on ? 1 : 0.4;
+        }
+        void ShowScale()
+        {
+            Use(shrinkRow, S.PrintScale != PrintScale.Size);
+            Use(enlargeRow, S.PrintScale != PrintScale.Size);
+            Use(percentRow, S.PrintScale == PrintScale.Percent);
+            Use(setSizeRow, S.PrintScale == PrintScale.Size);
+        }
+        var sizeCombo = Combo("Size", "Fit to the page (with the two options below), a percentage of that size, or an exact width or height.",
+            PrintLayout.ScaleChoices, () => S.PrintScale, v => S.PrintScale = v, () => { app.Changed(); ShowScale(); });
+        shrinkRow = Toggle("Shrink to fit the page", "Pictures bigger than the page are made smaller to fit. Off: printed at their own size (96 pixels to the inch), so a big one is cut off at the edges.",
+            () => S.PrintShrink, v => S.PrintShrink = v);
+        enlargeRow = Toggle("Enlarge to fit the page", "Small pictures are made bigger to fill the page. Off: printed at their own size.",
+            () => S.PrintEnlarge, v => S.PrintEnlarge = v);
+        percentRow = SliderRow("Percentage", "With Size set to a percentage: 50% prints half as wide and half as high as fitting to the page would.",
+            PrintLayout.MinPercent, PrintLayout.MaxPercent, 5, () => S.PrintPercent, v => S.PrintPercent = (int)v, v => $"{v:0}%", out _);
+        setSizeRow = SetSizeRow();
+        ShowScale();
+        p.Children.Add(Card(
+            Combo("Orientation", "Automatic: landscape for wide pictures, portrait for tall ones.",
+                PrintLayout.PageChoices, () => S.PrintPage, v => S.PrintPage = v),
+            sizeCombo, shrinkRow, enlargeRow, percentRow, setSizeRow,
+            Toggle("Rotate the picture to suit the page", "Turns a wide picture on a portrait page (or a tall one on a landscape page), so it prints bigger.",
+                () => S.PrintRotate, v => S.PrintRotate = v),
+            Toggle("Center on the page", "Off: the picture goes in the top left corner.", () => S.PrintCenter, v => S.PrintCenter = v),
+            Combo("Margins", null, PrintLayout.Margins, () => PrintLayout.Margins.Any(m => m.value == S.PrintMargin) ? S.PrintMargin : 36, v => S.PrintMargin = v),
+            Toggle("Print the date and time at the bottom", null, () => S.PrintDateTime, v => S.PrintDateTime = v)));
+
+        p.Children.Add(Heading("Colors"));
+        p.Children.Add(Card(
+            Combo("Colors", "Black and white makes every pixel either black or white: crisp text, and no gray ink.",
+                PrintLayout.ColorChoices, () => S.PrintColors, v => S.PrintColors = v),
+            Toggle("Inverted colors", "Dark pages print light: saves ink with screenshots of apps in dark mode.", () => S.PrintInvert, v => S.PrintInvert = v)));
+
+        p.Children.Add(Card(
+            Toggle("Show the print window every time a picture is printed", "The printer, copies and all these options, with a preview of the page; what you choose there is kept for next time. Off: Print opens the Windows print window and uses these options as they are.",
+                () => S.PrintAsk, v => S.PrintAsk = v)));
+        return p;
     }
 
     FrameworkElement BuildRecording()
@@ -498,7 +735,7 @@ internal sealed class SettingsWindow : Window
             Toggle("Record the microphone", "The default microphone in Windows sound settings.", () => S.RecordMic, v => S.RecordMic = v),
             Toggle("Show the mouse pointer", null, () => S.RecordCursor, v => S.RecordCursor = v),
             Toggle("Count down 3, 2, 1 before recording", "Esc during the countdown cancels.", () => S.RecordCountdown, v => S.RecordCountdown = v),
-            Toggle("Open the recording to watch, trim and save", "Off: recordings are saved to the videos folder straight away.", () => S.RecordShowEditor, v => S.RecordShowEditor = v)));
+            Toggle("Open the recording to watch, trim and save", "Off: recordings are saved to the videos folder right away.", () => S.RecordShowEditor, v => S.RecordShowEditor = v)));
 
         p.Children.Add(Heading("GIF and WebM"));
         var ffText = Secondary(new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) });
@@ -524,7 +761,7 @@ internal sealed class SettingsWindow : Window
         ffButtons.Children.Add(choose);
         ffButtons.Children.Add(auto);
         p.Children.Add(Card(
-            Row("Animated GIF", "Built in. In the recording window, GIF / WebM ▾ › Animated GIF: frame rate, width, colours, dithering, speed, looping and a file size limit.", null),
+            Row("Animated GIF", "Built in. In the recording window, GIF / WebM ▾ › Animated GIF: frame rate, width, colors, dithering, speed, looping and a file size limit.", null),
             Row("WebM video", "Uses the free ffmpeg tool (Windows has no WebM encoder): resolution, quality or bit rate, file size limit, frame rate, sound, VP9 or VP8, speed, and Intel GPU encoding.", null),
             Row("ffmpeg", null, ffButtons, ffText)));
         p.Children.Add(Secondary(new TextBlock { Text = "Your last GIF and WebM choices are remembered. Both save the part between the trim handles.", FontSize = 12, Margin = new Thickness(2, -8, 0, 12), TextWrapping = TextWrapping.Wrap }));
@@ -547,9 +784,9 @@ internal sealed class SettingsWindow : Window
             HotkeyRow("Capture menu", "The same menu as clicking the tray icon.", nameof(S.HotkeyCaptureMenu), () => S.HotkeyCaptureMenu, v => S.HotkeyCaptureMenu = v),
             HotkeyRow("Region", "Drag an area, or click a window to take all of it.", nameof(S.HotkeyRegion), () => S.HotkeyRegion, v => S.HotkeyRegion = v),
             HotkeyRow("Full screen", "The screen the mouse is on.", nameof(S.HotkeyFullScreen), () => S.HotkeyFullScreen, v => S.HotkeyFullScreen = v),
-            HotkeyRow("Window", "Click a window.", nameof(S.HotkeyWindow), () => S.HotkeyWindow, v => S.HotkeyWindow = v),
+            HotkeyRow("Window", S.WindowShortcutActive ? "Takes the window in front right away (Settings › Capture)." : "Click a window.", nameof(S.HotkeyWindow), () => S.HotkeyWindow, v => S.HotkeyWindow = v),
             HotkeyRow("Window from list", "Pick from the open windows (even covered or minimized ones).", nameof(S.HotkeyWindowList), () => S.HotkeyWindowList, v => S.HotkeyWindowList = v),
-            HotkeyRow("Last region", "The same area as last time, straight away.", nameof(S.HotkeyLastRegion), () => S.HotkeyLastRegion, v => S.HotkeyLastRegion = v),
+            HotkeyRow("Last region", "The same area as last time, right away.", nameof(S.HotkeyLastRegion), () => S.HotkeyLastRegion, v => S.HotkeyLastRegion = v),
             HotkeyRow("Scrolling capture", "Scroll a window and capture all of it as one picture.", nameof(S.HotkeyScroll), () => S.HotkeyScroll, v => S.HotkeyScroll = v),
             HotkeyRow("Full web page", "Click a page in your browser; it is captured from top to bottom.", nameof(S.HotkeyWebPage), () => S.HotkeyWebPage, v => S.HotkeyWebPage = v)));
 
@@ -763,10 +1000,15 @@ internal sealed class SettingsWindow : Window
                 string file = await Updates.DownloadAsync(u, new Progress<double>(v => progress.Value = v), downloading.Token);
                 install.Content = "Installing…";
                 install.IsEnabled = false;
+                if (!await app.ReadyToClose())              // an open picture that isn't saved: asked about first
+                {
+                    SetNote(problem, "Not updated, so your picture stays open. Click Download and install when you're ready.");
+                    return;
+                }
                 string? error = app.ApplyUpdate(file);       // on success the app restarts into the new version
                 if (error != null) SetNote(problem, error);
             }
-            catch (OperationCanceledException) { SetNote(problem, "The download was cancelled."); }
+            catch (OperationCanceledException) { SetNote(problem, "The download was canceled."); }
             catch (Exception ex) { Log.Error("update", ex); SetNote(problem, ex.Message); }
             finally
             {

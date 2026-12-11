@@ -10,7 +10,7 @@ Launcher. It runs in the notification area (the tray). **Left-click the tray ico
 
 <br clear="right">
 
-![Still zoom: the screen frozen at 2× with a circle, an arrow, a highlight and a tick drawn on it](docs/screenshots/still-zoom.png)
+![Still zoom: the screen frozen at 2× with a circle, an arrow, a highlight and a check mark drawn on it](docs/screenshots/still-zoom.png)
 *Still zoom at 2×, with the drawing toolbar along the top.*
 
 ## Install
@@ -54,8 +54,8 @@ shown as crisp blocks, and from 8× a grid appears between them. Move the mouse 
 toolbar (see [Drawing](#drawing)). Ctrl+C copies the view,
 Ctrl+S saves it, C copies the color under the mouse, F1 lists every key, and 9 jumps to the maximum zoom.
 
-![Still zoom at pixel level: every screen pixel is a block with a grid between them, and the position and colour under the mouse in the corner](docs/screenshots/pixel-zoom.png)
-*Pixel level (16×), with the grid and the position and colour of the pixel under the mouse (I shows or hides it).*
+![Still zoom at pixel level: every screen pixel is a block with a grid between them, and the position and color under the mouse in the corner](docs/screenshots/pixel-zoom.png)
+*Pixel level (16×), with the grid and the position and color of the pixel under the mouse (I shows or hides it).*
 
 **Live zoom** magnifies the live screen (1.5×–3×) while everything keeps working, full screen or as a lens that follows
 the mouse. Ctrl+Alt+wheel zooms and Esc stops. The picture no longer shakes while zooming: the magnifier only accepts
@@ -69,33 +69,58 @@ Region (with a pixel loupe; arrow keys nudge the pointer by 1 px), full screen, 
 (captures a window's own pixels even when it is covered; minimized windows are restored first), last region,
 **scrolling capture** (scrolls a window and stitches it into one tall picture; toolbars, sticky headers and the
 scrollbar are kept once rather than repeated), and **full web page** (the same, starting from the top of the page).
-An optional 3, 5 or 10 second delay is in the menu.
+An optional 3, 5 or 10 second delay is in the menu. The window shortcut can also take the window in front right away,
+and window pictures can be taken as they look on screen or as just the window, leaving out anything in front of it
+(Settings › Capture › Window captures). A camera sound on each capture is optional.
 
 ![Selecting a region: the screen is dimmed except the selected card, with its size above it and a pixel loupe beside the pointer](docs/screenshots/region-select.png)
-*Selecting a region: its size is shown above it, and the loupe shows the pixels, position and colour under the pointer.*
+*Selecting a region: its size is shown above it, and the loupe shows the pixels, position and color under the pointer.*
 
 <img src="docs/screenshots/capture-result.png" align="right" width="430" alt="The save menu after a capture: Save, Save as, Copy, Print, Draw on it, Open in, Copy text and Pin to screen">
 
 After a capture, the **save menu** (right) offers:
-* **Save**: straight to your folder, using your file type (PNG, JPEG, BMP, TIFF, GIF) and name pattern
-  (`{date} {time} {type} {window} {computer}`). Settings › Capture.
-* **Save as…**, **Copy**, **Print…** (fits the page, turned to landscape for wide pictures).
+* **Save**: straight to your folder (or a folder in it for each day, month or year), using your file type (PNG, JPEG,
+  BMP, TIFF, GIF) and [file name](#file-names). Settings › Capture.
+* **Save as…**, **Copy**, **Print…** (see [Printing](#printing)).
 * **Draw on it**: the same [drawing tools](#drawing), including pixelate for hiding private details and copying a
-  part of the picture. The window fits the whole toolbar, and Done and Cancel are always visible.
-* **Open in ▾**: picture apps found on this PC (Paint, Paint.NET, Photoshop, GIMP and whatever Windows offers in
-  "Open with" for PNG files) plus any you add. Choose which show in Settings › Capture.
+  part of the picture, plus the [picture tools](#the-capture-editor): crop, turn, resize, canvas size, invert and grayscale. The window
+  fits the whole toolbar, and Done, Copy and Cancel are always visible.
+* **Open in ▾**: **Ready Zoom and Record editor** first (the picture moves to an editor window of its own and the menu
+  closes; save from there), then picture apps found on this PC (Paint, Paint.NET, Photoshop, GIMP and whatever Windows
+  offers in "Open with" for PNG files) plus any you add. Choose which show in Settings › Capture.
 * **Copy text**: reads the text in the picture with Windows' own offline text recognition.
 * **Pin to screen**: keeps the picture on top; drag to move, wheel to resize, Ctrl+wheel to see through.
 
-Settings › Capture › "After a capture" can skip the menu and save and/or copy straight away.
+Settings › Capture › "After a capture" can skip the menu and save and/or copy right away, or open the picture in
+the editor. Other options there: copy the saved file's path to the clipboard (to paste into a chat or an upload box),
+use at most 256 colors for PNG, BMP and TIFF, ask for the JPEG quality (or 256 colors) each time with the file size
+shown as you choose, and turn off the "Saved" messages.
 
 **Keep the file under** (in the save menu and Settings › Capture) sets a file size, for forms and chats that limit
 uploads. Saving keeps the full picture whenever it can: JPEG quality comes down (no lower than 40), and PNG, TIFF, BMP and
-GIF switch to the picture's exact colours or a 256-colour palette. Only if that still isn't small enough is the picture
-made smaller, as large as fits. The save menu shows what it will do before you save, for example *PNG, 256 colours, 115 KB*
-or *1289 × 725, 256 colours, 60 KB*. Copy and Open in always use the full picture.
+GIF switch to the picture's exact colors or a 256-color palette. Only if that still isn't small enough is the picture
+made smaller, as large as fits. The save menu shows what it will do before you save, for example *PNG, 256 colors, 115 KB*
+or *1289 × 725, 256 colors, 60 KB*. Copy and Open in always use the full picture.
 
 <br clear="right">
+
+### File names
+Settings › Capture › File names offers ready-made names (*Ready Zoom and Record 2026-12-10 20.08.15*, *Screenshot …*,
+*Notepad 2026-12-10 …*, *Capture 001* and more), or type your own and add the parts that change with buttons: date,
+time, type (Region, Window…), window name, number (001, 002… one more for every file), computer name and user name. The
+date can be 2026-12-10, 10-12-2026, 12-10-2026, 20261210 or 10 Dec 2026, and the time 20.08.15, 20-08-15, 200815 or
+8.08.15 PM. An example updates as you type, and *Start again at 001* resets the number.
+
+### Printing
+**Print…** (Ctrl+P in the save menu and the editor) opens a print window with a preview of the page as it will print:
+the printer (the last one used is remembered), copies, orientation (automatic turns the page to landscape for wide
+pictures), the size (fit to the page, with shrink and/or enlarge; a percentage of that, such as 50%; or an exact width
+or height in inches, centimeters or millimeters, the other side following the picture's shape; it shows the size the
+picture will print at), rotate the picture to suit the page, center it, margins, the date and time at the bottom, and
+full color, grayscale or black and white, with or without inverted colors (saves ink with dark-mode screenshots).
+*Windows print window…* there opens the Windows one for paper size, quality and the printer's own settings. The same
+options are in Settings › Printing; with *Show the print window every time* off, Print goes straight to the Windows
+print window and uses them as they are.
 
 ## Screen recording
 Record a region, a window or the whole screen to MP4 at full resolution, at 60 or 30 fps. Optionally record the
@@ -119,13 +144,13 @@ encoder, so it is quick and needs nothing installed.
 **GIF / WebM ▾** in that window saves the kept part in other formats:
 
 <p>
-  <img src="docs/screenshots/export-gif.png" width="49%" align="top" alt="Save as GIF: frame rate, width, colours, playback speed, dithering and loop">
+  <img src="docs/screenshots/export-gif.png" width="49%" align="top" alt="Save as GIF: frame rate, width, colors, playback speed, dithering and loop">
   <img src="docs/screenshots/export-webm.png" width="49%" align="top" alt="Save as WebM: resolution, quality, file size limit, frame rate, speed, sound, codec and encoding speed">
 </p>
 
 * **Animated GIF** (built in, nothing to install): frame rate 5–30 fps (shows how many frames that makes), width,
-  number of colours (16–256), dithering, playback speed (0.5×–4×), loop forever or play once, and a **file size limit**
-  (a GIF that comes out bigger is made again with dithering off, a lower frame rate, fewer colours, and only then a
+  number of colors (16–256), dithering, playback speed (0.5×–4×), loop forever or play once, and a **file size limit**
+  (a GIF that comes out bigger is made again with dithering off, a lower frame rate, fewer colors, and only then a
   narrower picture). Each frame stores only what changed, so screen recordings make small GIFs.
 * **WebM** (needs the free ffmpeg tool, found automatically or chosen in Settings › Recording; for example
   `winget install Gyan.FFmpeg`): resolution, automatic quality or a fixed bit rate, a **file size limit** (it lowers
@@ -138,41 +163,107 @@ Media Foundation, on the same GPU device. A 2560×1440 test recorded a steady 60
 
 ## Draw on screen
 Draws over the live screen (videos keep playing underneath) with the same tools. W toggles a whiteboard, K a
-blackboard, and Enter (or the camera button) captures the screen with your drawing and opens the save menu. Esc stops.
+blackboard, and Enter (or the camera button) captures the screen with your drawing and opens the save menu. Ctrl+C (or
+the copy button) copies the screen with your drawing to the clipboard instead. Esc stops.
 
-![Drawing on screen: a circle round a chart's peak, arrows, a highlighted sentence, a box round a table row and a text note](docs/screenshots/draw.png)
+![Drawing on screen: a circle around a chart's peak, arrows, a highlighted sentence, a box around a table row and a text note](docs/screenshots/draw.png)
 
 ## Drawing
 Still zoom, draw on screen and **Draw on it** share one toolbar. In a narrow window it wraps onto more rows, so no
 button is ever hidden. A second row shows the options for the tool, or for the drawing you have selected.
 
-* **Select and move** (V): click a drawing to select it and drag to move it. The colour, thickness and options then
+* **Select and move** (V): click a drawing to select it and drag to move it. The color, thickness and options then
   change that drawing; Delete removes it.
-* **Pen, highlighter, line, arrow, rectangle, ellipse.** **Fill** colours the inside of rectangles, ellipses and pen
+* **Grab points**: a selected drawing shows square grab points on its corners and sides; drag one to resize it to the
+  size you want. Lines and arrows have a round grab point at each end instead: drag either end to make it longer or
+  shorter or to turn it (Shift keeps 45° steps). A shape, line, arrow or pixelated area stays selected after you draw
+  it, so you can adjust it right away; picking a color then changes it, and Esc or a click elsewhere lets it go.
+  Text boxes, speech bubbles, pen drawings (stretched) and copied parts resize the same way.
+* **Rotating**: emoji, symbols, rubber stamps and text have a round blue grab point just beyond each corner; drag one
+  to rotate the drawing about its middle (Shift: 15° steps; it settles level or on its side when close). A rotated
+  drawing still moves, resizes and can be typed into, and the options row shows **Straighten** to put it back level.
+  Ctrl+Z undoes a rotation. Speech bubbles stay level, since their tail points at something.
+* **Pen, highlighter, line, arrow, rectangle, ellipse.** **Fill** colors the inside of rectangles, ellipses and pen
   shapes, at 100, 75, 50 or 25 % opacity. The highlighter has its own opacity, from 20 to 80 %. Shift makes squares,
   circles and 45° lines.
-* **Text** (T): click and type. Enter starts a new line; Esc, Ctrl+Enter or a click outside finishes. Click a text
-  again to change it, and drag it (or its edge while typing) to move it. Font, size, bold, italic, underline
-  (Ctrl+B / I / U), bullets or numbering, shadow, and a background colour with its own opacity; they apply to the whole
-  text. In a list Enter starts the next bullet or number, and numbers stay in order when a line is added in between.
-* **Pixelate** (X): light, medium, heavy or very heavy. A pixelated area can be moved, and it pixelates what is under it.
-* **Copy a part** (M): drag a rectangle, or draw a loop freehand, round part of the picture, then drag the copy
-  wherever you want it. It can have a border (set by the colour and thickness buttons) and a shadow.
+* **Text** (T): click and type, or drag a box first: the text then wraps to the box's width. Enter starts a new line;
+  Esc, Ctrl+Enter or a click outside finishes. Click a text again to change it, and drag it (or its edge while typing)
+  to move it. Its grab points resize the box, even before anything is typed. Font (Arial by default), size in points
+  (12 by default, as in Word), bold, italic, underline (Ctrl+B / I / U), bullets or numbering, shadow, and a background
+  color with its own opacity; they apply to the whole text. In a list Enter starts the next bullet or number, and
+  numbers stay in order when a line is added in between.
+* **Speech bubble** (B): drag a box (or click for a standard size) and type. The yellow grab point aims the tail; the
+  others resize the bubble. Its outline takes the color, and **Fill** sets the inside (white by default, or none).
+* **Counter** (N): each click places the next number in a circle: 1, 2, 3… The thickness button sets its size. Numbers
+  carry on from the highest one on the picture, so removing the last one (or Ctrl+Z) gives its number back.
+* **Pixelate** (X): light, medium, heavy or very heavy. A pixelated area can be moved or resized, and it pixelates what
+  is under it.
+* **Copy a part** (M): drag a rectangle, or draw a loop freehand, around part of the picture, then drag the copy
+  wherever you want it, or drag its grab points to enlarge it (a zoomed-in callout). It can have a border (set by the
+  color and thickness buttons) and a shadow.
+* **Emoji, symbols and rubber stamps** (J): the smiley button opens a list with two tabs. **Emoji** has faces, hands,
+  marks and symbols, arrows, things, and nature. **Symbols** lists its subjects down the side: science, buildings,
+  garden, nature, ocean, ships, vehicles, navigation, architecture, animals, sea creatures, ocean items, food items,
+  pets, furniture, tools, computers, networks, general shapes, hazardous symbols, danger symbols, airplanes and
+  airships, streets, roads, traffic items, and **rubber stamps** (APPROVED, PAID, DRAFT, CONFIDENTIAL, VOID, SIGN HERE
+  and more, in red, green or blue ink). The list opens where you left it. Pick one, then click where it goes; each
+  click places another. Emoji and symbols are drawn in full color from the Windows emoji font, and stamps as shapes, so
+  all of them stay sharp at any size: drag a corner to resize one (it keeps its shape), and the next comes out that size. With one selected, the button in the
+  options row swaps it for another emoji, symbol or stamp.
 * **Eraser** (E): click or drag over drawings to remove them.
-* **Colours**: eight, plus your own. ⊕ opens a colour picker (or type a hex code), and *Add to the bar* keeps the
-  colour on the toolbar (up to 12). Right-click one of your colours to remove it.
+* **Colors**: eight, plus your own. ⊕ opens a color picker (or type a hex code), and *Add to the bar* keeps the
+  color on the toolbar (up to 12). Right-click any color, standard or your own, for a small menu: use it, or take it
+  off the bar. Right-click ⊕ (or any color) to put the standard colors back.
+* **Thickness**: the line button shows the next line's thickness in its color; click it for a list of lines from 2 to
+  26 pixels thick (for text: a list of text sizes).
 
 Pixelate and copy a part use the picture under the drawing, so on screen they don't work over the whiteboard or
 blackboard.
 
 | Key | Does |
 |---|---|
-| V, P, H, L, A, R, O, T, X, M, E | Select, pen, highlighter, line, arrow, rectangle, ellipse, text, pixelate, copy a part, eraser |
-| 1–8 | The eight colours |
+| V, P, H, L, A, R, O, T, B, N, J, X, M, C, E | Select, pen, highlighter, line, arrow, rectangle, ellipse, text, speech bubble, counter, emoji, pixelate, copy a part, crop (capture editor), eraser |
+| 1–9 | The colors, in the order they are on the bar |
 | [ / ] | Thinner / thicker (text: smaller / bigger) |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Delete | Removes the selected drawing, or every drawing when none is selected |
 | Esc | Closes a list, finishes the text or drops the selection; with none of those, closes |
+
+### The capture editor
+**Draw on it** and **Open in › Ready Zoom and Record editor** open the picture in an editor laid out like most picture
+editors: a menu bar (**File**, **Edit**, **Tools**, **Picture**, **View**, with every command and its shortcut), a
+toolbar under it (save, save as, copy, print, open in another app, undo, redo, delete, erase all, settings, and the zoom),
+a row for the colors, the thickness and the options of the tool or the selected drawing, and the drawing and picture
+tools in a strip down the left side (it wraps into a second column when the window is short). View has zoom in and out
+(Ctrl+plus / Ctrl+minus, or Ctrl+wheel), fit in the window (Ctrl+0), actual size (Ctrl+1) and a list of zoom levels;
+clicking the zoom level in the toolbar opens the same list (25, 50, 75, 100 % = actual size, 150, 200, 400 %, or fit).
+
+**Zoom with the mouse wheel** is on to start with: the wheel zooms in and out around the pointer, Shift+wheel scrolls, and
+dragging with the wheel (middle button) pressed moves the picture around. The mouse button beside the zoom level turns
+it off and on (off: the wheel scrolls and Ctrl+wheel zooms), as do View › Zoom with the mouse wheel and Settings ›
+Capture › The editor.
+
+The picture tools:
+
+* **Crop** (C): drag over the part to keep, adjust it with the grab points or drag it, then press Enter (or click
+  *Crop*, or double-click inside). Esc cancels. Drawings stay where they were on the picture.
+* **Turn left / turn right**, and **Resize** (width and height in pixels, kept in proportion or not, or 25–200 %).
+  These make the drawings part of the picture first.
+* **Canvas size**: makes the canvas bigger, with space added on every side (*Same on every side*) or only on the sides
+  you choose (top, left, right, bottom), in pixels, inches or centimeters (96 pixels to the inch), in white, black or
+  the drawing color. It shows the new size as you type; drawings stay where they were on the picture.
+* **Invert colors** changes the picture only; drawings keep their colors.
+* **Grayscale** turns the picture gray, and clicking it again brings the colors back, even after cropping, turning or
+  resizing in between. The button stays lit while it is on. Drawings keep their colors.
+* **Copy** (Ctrl+C) copies the picture with the drawings. Everything can be undone with Ctrl+Z.
+
+Opened from **Open in** (or straight after each capture, Settings › Capture › After a capture), the editor is a normal
+window of its own with **Save** (Ctrl+S: to your capture folder the first time, then over that same file), **Save as…**
+(Ctrl+Shift+S), **Copy**, **Print…** (Ctrl+P), **Open in** (the picture, with your drawing, goes to another picture app)
+and **Close**. Closing asks before a picture that was never saved, or has changed since, is lost. So does exiting Ready
+Zoom and Record (from the tray, Settings, an update, or the installer), for this editor and for a drawing made with
+**Draw on it**: Yes saves the picture, No lets it go, Cancel keeps the app open. Opened with **Draw on
+it**, it has **Done** (Ctrl+Enter: the changes go back to the capture menu) and **Cancel** instead.
 
 ## GPU or CPU
 **Settings › Graphics › Renderer.** GPU (default) draws still zoom with DirectX and runs live zoom on the Windows
@@ -181,7 +272,7 @@ Recording always uses the graphics card's video encoder.
 
 ## Settings, tray and startup
 Every option is in **Settings**: the gear in the capture menu, or **Settings…** when you right-click the tray icon.
-Changes apply straight away.
+Changes apply right away.
 
 ![Settings, open at the Still zoom page: maximum zoom up to 16× pixels, starting zoom, zoom step and display options](docs/screenshots/settings.png)
 
@@ -223,7 +314,7 @@ The same page links to this repository, its releases and issues.
 * Testing aids (run without the tray app):
   `--test-record seconds file.mp4 [screen|region|window] [mic] [nosound]`, `--test-trim in.mp4 out.mp4 start end`,
   `--test-scroll out.png`, `--test-ocr picture.png out`, `--test-winsnap out.png`, `--test-editors out`,
-  `--test-gif in.mp4 out.gif fps width colours dither(0/1) speed start end`,
+  `--test-gif in.mp4 out.gif fps width colors dither(0/1) speed start end`,
   `--test-webm in.mp4 out.webm height kbps sizeMB audio(0/1) vp9|vp8 gpu(0/1) speed start end`,
   `--test-update pretendVersion out scratch.exe [apiUrl]` (downloads the latest release and swaps it in for a scratch copy),
   `--test-fitimage in.png out.(png|jpg|bmp|tif|gif) limitKB [jpegQuality]`, `--test-fitmp4 in.mp4 out.mp4 limitMB start end [fps]`,
