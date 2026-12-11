@@ -42,7 +42,14 @@ internal sealed class App : Application
     Recorder? recorder;
     RecordingBar? recBar;
     RegionFrame? recFrame;
+    InputOverlay? recInput;
+    IDisposable? recIcons;                  // desktop icons hidden for this recording
+    WebcamOverlay? recCam;
     bool discardRecording;
+    // Between picking what to record and the first frame (the countdown, then the recorder starting): a stop then
+    // calls the recording off rather than being missed.
+    bool recordStarting, stopWhileStarting;
+    System.Threading.CancellationTokenSource? countdownStop;
     public bool IsRecording => recorder != null;
     public bool RecordingPaused => recorder?.Paused == true;
 
@@ -61,7 +68,8 @@ internal sealed class App : Application
             ClipCursorNone(IntPtr.Zero);
             ex.Handled = true;
         };
-        AppDomain.CurrentDomain.UnhandledException += (_, ex) => { Log.Write("fatal: " + ex.ExceptionObject); ClipCursorNone(IntPtr.Zero); };
+        AppDomain.CurrentDomain.UnhandledException += (_, ex) => { Log.Write("fatal: " + ex.ExceptionObject); ClipCursorNone(IntPtr.Zero); DesktopIcons.RestoreNow(); };
+        DesktopIcons.RestoreAfterCrash();
         TaskScheduler.UnobservedTaskException += (_, ex) => { Log.Error("task", ex.Exception); ex.SetObserved(); };
 
         if (Settings.Renderer == Renderer.Cpu) RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
@@ -78,6 +86,11 @@ internal sealed class App : Application
         AutoStart.Apply(Settings.StartWithWindows);
         GpuInfo.ApplyPreference(Settings.Gpu);
         Settings.Save();          // keeps any moves made while loading (e.g. folders renamed with the app)
+        {
+            string captures = Settings.SaveFolder, videos = Settings.VideoFolder;
+            bool sub = Settings.FileFolders != SubFolders.None;
+            Task.Run(() => CaptureHistory.SeedIfNew(captures, sub, videos));
+        }
         _ = Task.Run(TempRecordings.CleanUp);
 
         bool trayStart = args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase));
@@ -293,6 +306,7 @@ internal sealed class App : Application
             case "in": ZoomStep(1); break;
             case "out": ZoomStep(-1); break;
             case "menu": ShowCaptureMenu(); break;
+            case "history": ShowHistory(); break;
             case "region": CaptureRegion(); break;
             case "screen": CaptureFullScreen(); break;
             case "window": CaptureWindow(); break;
@@ -518,9 +532,18 @@ internal sealed class App : Application
 
     (Capture frozen, RECT rect) Freeze()
     {
-        try { DwmFlush(); } catch { }
         var vr = ScreenGrab.VirtualScreen;
-        return (Capture.Screen(vr, Settings.CaptureCursor), vr);
+        return (Grab(vr), vr);
+    }
+
+    /// <summary>The screen as it is now, without the desktop icons when Settings › Capture asks for that.</summary>
+    Capture Grab(RECT r)
+    {
+        using (DesktopIcons.Hide(Settings.HideDesktopIcons))
+        {
+            try { DwmFlush(); } catch { }
+            return Capture.Screen(r, Settings.CaptureCursor);
+        }
     }
 
     public void CaptureRegion() => RunCapture(async () =>
@@ -561,9 +584,8 @@ internal sealed class App : Application
 
     public void CaptureFullScreen() => RunCapture(() =>
     {
-        try { DwmFlush(); } catch { }
         var m = Monitors.FromCursor();
-        HandleCapture(Capture.Screen(m.Bounds, Settings.CaptureCursor).Bitmap, "Screen", null);
+        HandleCapture(Grab(m.Bounds).Bitmap, "Screen", null);
         return Task.CompletedTask;
     });
 
@@ -621,9 +643,8 @@ internal sealed class App : Application
         if (Settings.LastRegion is not { Length: 4 } a) { CaptureRegion(); return; }
         RunCapture(() =>
         {
-            try { DwmFlush(); } catch { }
             var r = ScreenGrab.Intersect(new RECT(a[0], a[1], a[2], a[3]), ScreenGrab.VirtualScreen);
-            if (!ScreenGrab.IsEmpty(r)) HandleCapture(Capture.Screen(r, Settings.CaptureCursor).Bitmap, "Region", null);
+            if (!ScreenGrab.IsEmpty(r)) HandleCapture(Grab(r).Bitmap, "Region", null);
             return Task.CompletedTask;
         });
     }
@@ -636,7 +657,8 @@ internal sealed class App : Application
         var r = ScreenGrab.Intersect(pick.Rect, vr);
         if (r.Width < 40 || r.Height < 40) return;
         await Task.Delay(120);
-        var bmp = await ScrollCapture.RunAsync(r, pick.Window, webPage || Settings.ScrollToTopFirst, Settings.ScrollMaxHeight);
+        var bmp = await ScrollCapture.RunAsync(r, pick.Window, pick.Point, webPage || Settings.ScrollToTopFirst, Settings.ScrollMaxHeight,
+                                               webPage ? "Web page" : "Scrolling", Settings.ScrollKeepScreens);
         if (bmp != null) HandleCapture(bmp, webPage ? "Web page" : "Scrolling", pick.Title);
     });
 
@@ -691,8 +713,19 @@ internal sealed class App : Application
     /// </summary>
     public void NotifySaved(string path, string? note = null)
     {
+        CaptureHistory.Add(path);
         if (!Settings.ShowNotifications) return;
         tray?.ShowTip("Saved", $"{Path.GetFileName(path)}\n{(note != null ? note + "\n" : "")}Click to show it in its folder.", () => ShowInFolder(path));
+    }
+
+    /// <summary>A note by the clock (always shown: it answers something the user just did).</summary>
+    public void ShowTip(string title, string text) => tray?.ShowTip(title, text);
+
+    /// <summary>Recent captures and recordings.</summary>
+    public void ShowHistory()
+    {
+        if (Exiting) return;
+        HistoryWindow.ShowFor(this);
     }
 
     public static void ShowInFolder(string path)
@@ -715,7 +748,7 @@ internal sealed class App : Application
 
     public async void ToggleRecording(RecordKind kind)
     {
-        if (recorder != null) { StopRecording(); return; }
+        if (recorder != null || recordStarting) { StopRecording(); return; }
         if (busy) return;
         busy = true;
         RECT area;
@@ -752,13 +785,33 @@ internal sealed class App : Application
                     SetForegroundWindow(pick.Window);
                 }
             }
-            if (Settings.RecordCountdown && !await Countdown.RunAsync(ScreenGrab.Intersect(area, mon.Bounds), 3)) return;
+            recordStarting = true;
+            stopWhileStarting = false;
+            countdownStop = new System.Threading.CancellationTokenSource();
+            // Desktop icons go before the countdown and stay away until the recording ends (a window recording sees only its window).
+            if (kind != RecordKind.Window) recIcons = DesktopIcons.Hide(Settings.HideDesktopIcons);
+            // The webcam comes on before the countdown, so it is there from the first frame (a window recording sees only its window).
+            if (Settings.RecordWebcam && kind != RecordKind.Window)
+                recCam = await WebcamOverlay.OpenAsync(ScreenGrab.Intersect(area, mon.Bounds), mon.Scale, Settings.WebcamSize,
+                                                       problem => tray?.ShowTip("Recording without the webcam", problem));
+            if (Settings.RecordCountdown && !await Countdown.RunAsync(ScreenGrab.Intersect(area, mon.Bounds), 3, countdownStop.Token, Settings.RecordMic)) return;
+            if (stopWhileStarting) return;
             var opts = new RecordOptions
             {
                 Fps = Settings.RecordFps, Quality = Settings.RecordQuality, Cursor = Settings.RecordCursor,
                 SystemAudio = Settings.RecordSystemAudio, Microphone = Settings.RecordMic,
             };
-            recorder = await Recorder.StartAsync(target, opts, Recorder.TempPath());
+            var started = await Recorder.StartAsync(target, opts, Recorder.TempPath());
+            if (stopWhileStarting)
+            {
+                // Stopped before anything was recorded: there is nothing to keep.
+                started.Stop();
+                await started.Completion;
+                TempRecordings.Remove(started.FilePath);
+                Log.Write("Recording stopped as it was starting; nothing kept.");
+                return;
+            }
+            recorder = started;
         }
         catch (Exception ex)
         {
@@ -767,10 +820,23 @@ internal sealed class App : Application
             recorder = null;
             return;
         }
-        finally { busy = false; }
+        finally
+        {
+            busy = false;
+            recordStarting = false;
+            countdownStop?.Dispose();
+            countdownStop = null;
+            if (recorder == null) { recCam?.Close(); recCam = null; recIcons?.Dispose(); recIcons = null; }     // called off: the camera goes off, the icons come back
+        }
 
         var rec = recorder;
         if (kind == RecordKind.Region) { recFrame = new RegionFrame(area, mon.Scale); recFrame.Show(); }
+        // Clicks and shortcuts drawn over the area, so they are recorded (a window recording sees only its window).
+        if ((Settings.RecordShowClicks || Settings.RecordShowKeys) && kind != RecordKind.Window)
+        {
+            try { recInput = new InputOverlay(ScreenGrab.Intersect(area, mon.Bounds), Settings.RecordShowClicks, Settings.RecordShowKeys); recInput.Show(); }
+            catch (Exception ex) { Log.Error("clicks and keys", ex); recInput = null; }
+        }
         recBar = new RecordingBar(this, rec, area, mon, Hotkey.Parse(Settings.HotkeyRecord).ToString());
         recBar.StopClicked += StopRecording;
         recBar.DiscardClicked += DiscardRecording;
@@ -780,6 +846,9 @@ internal sealed class App : Application
         string? error = await rec.Completion;
         recBar?.Close(); recBar = null;
         recFrame?.Close(); recFrame = null;
+        recInput?.Close(); recInput = null;
+        recCam?.Close(); recCam = null;
+        recIcons?.Dispose(); recIcons = null;
         recorder = null;
         tray?.Refresh();
         if (discardRecording)
@@ -826,11 +895,18 @@ internal sealed class App : Application
         }
     }
 
-    public void StopRecording() => recorder?.Stop();
+    /// <summary>Stops the recording; during the countdown, or while the recorder is still starting, calls it off.</summary>
+    public void StopRecording()
+    {
+        if (recorder != null) { recorder.Stop(); return; }
+        if (!recordStarting) return;
+        stopWhileStarting = true;
+        countdownStop?.Cancel();
+    }
 
     public void DiscardRecording()
     {
-        if (recorder == null) return;
+        if (recorder == null) { StopRecording(); return; }
         discardRecording = true;
         recorder.Stop();
     }
@@ -849,6 +925,8 @@ internal sealed class App : Application
     {
         StillZoomWindow.Current?.CloseNow();
         DrawWindow.Toggle(this);
+        // The recording bar stays on top of the drawing, so Stop is always in reach.
+        if (recBar != null) Dispatcher.BeginInvoke(() => recBar?.Raise(), System.Windows.Threading.DispatcherPriority.Background);
     }
 
     // ------------------------------------------------------------------ windows and settings
@@ -880,11 +958,15 @@ internal sealed class App : Application
     public void SaveSoon() { saveTimer.Stop(); saveTimer.Start(); }
 
     /// <summary>Any setting changed in the Settings window.</summary>
+    /// <summary>Raised by <see cref="Changed"/>, so an open Settings window can show the new values.</summary>
+    public event Action? SettingsChanged;
+
     public void Changed()
     {
         Settings.Normalize();
         SaveSoon();
         tray?.Refresh();
+        SettingsChanged?.Invoke();
     }
 
     public void HotkeysEdited() { Changed(); RegisterHotkeys(); }
@@ -971,6 +1053,7 @@ internal sealed class App : Application
         }
         catch (Exception ex) { Log.Error("exit", ex); }
         ClipCursorNone(IntPtr.Zero);
+        DesktopIcons.RestoreNow();
         Shutdown();
     }
 }

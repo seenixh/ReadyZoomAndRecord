@@ -3083,6 +3083,30 @@ internal sealed class Annotator
         Select(pm);
     }
 
+    /// <summary>
+    /// Pixelates several areas at once (hiding personal details): each is a pixelated area that can be moved, resized or
+    /// deleted, and one Undo takes them all back. Returns how many were added.
+    /// </summary>
+    public int AddPixelAreas(IEnumerable<Rect> areas)
+    {
+        if (Pixelate == null) return 0;
+        CommitText();
+        var added = new List<(Mark m, int i)>();
+        foreach (var r in areas)
+        {
+            if (r.IsEmpty || r.Width < 2 || r.Height < 2) continue;
+            var pm = new PixelMark(r, NewLook(DrawTool.Pixelate), Pixelate);
+            if (!pm.HasImage) continue;
+            layer.Children.Add(pm.Visual);
+            added.Add((pm, layer.Children.Count - 1));
+        }
+        if (added.Count == 0) return 0;
+        Push(new Op(() => { foreach (var (m, _) in added) Detach(m); }, () => { foreach (var (m, i) in added) Attach(m, i); }));
+        UpdateSelBox();
+        RefreshUi();
+        return added.Count;
+    }
+
     void MakeCut(Rect r, List<Point>? outline)
     {
         if (Crop == null) return;

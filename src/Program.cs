@@ -11,7 +11,7 @@ internal static class Program
 {
     const string MutexName = @"Local\ReadyZoomAndRecord.SingleInstance.v1";
     static readonly string[] Commands = { "still", "live", "lens", "stop", "in", "out", "settings", "exit", "menu", "region", "screen", "window",
-        "windowlist", "lastregion", "scroll", "webpage", "record", "recordwindow", "recordscreen", "draw" };
+        "windowlist", "lastregion", "scroll", "webpage", "record", "recordwindow", "recordscreen", "draw", "history" };
 
     [STAThread]
     static int Main(string[] args)

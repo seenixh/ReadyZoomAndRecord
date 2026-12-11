@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -24,6 +25,14 @@ namespace ReadyZoom;
 /// <summary>Helpers for small always-on-top windows that never show up in captures or recordings.</summary>
 internal static class Floating
 {
+#if DEBUG
+    // Testing aid for README screenshots: with READYZOOM_SCREENSHOTS=1 these windows show up in screen pictures
+    // (and recordings). Debug builds only.
+    static readonly bool InCaptures = Environment.GetEnvironmentVariable("READYZOOM_SCREENSHOTS") == "1";
+#else
+    const bool InCaptures = false;
+#endif
+
     public static void Prepare(Window w, bool clickThrough)
     {
         w.WindowStyle = WindowStyle.None;
@@ -37,7 +46,7 @@ internal static class Floating
         {
             var h = new WindowInteropHelper(w).Handle;
             AddExStyle(h, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | (clickThrough ? WS_EX_TRANSPARENT : 0));
-            SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+            if (!InCaptures) SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
             SetDwmInt(h, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
         };
     }
@@ -64,16 +73,30 @@ internal sealed class RegionFrame : Window
     }
 }
 
-/// <summary>3, 2, 1 before recording starts. Esc cancels.</summary>
+/// <summary>3, 2, 1 before recording starts. Esc (or Stop: <paramref name="stop"/>) cancels.</summary>
 internal static class Countdown
 {
-    public static async Task<bool> RunAsync(RECT area, int seconds)
+    /// <param name="mic">The microphone will be recorded: a level meter shows it can hear you.</param>
+    public static async Task<bool> RunAsync(RECT area, int seconds, CancellationToken stop = default, bool mic = false)
     {
         var text = new TextBlock { FontSize = 72, FontWeight = FontWeights.Bold, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center };
         var sub = new TextBlock { Text = "Recording starts…  Esc cancels", FontSize = 14, Foreground = Kit.DimText, HorizontalAlignment = HorizontalAlignment.Center };
         var stack = new StackPanel { Margin = new Thickness(36, 14, 36, 18) };
         stack.Children.Add(text);
         stack.Children.Add(sub);
+        MicMeter? meter = null;
+        if (mic)
+        {
+            meter = new MicMeter { Width = 190, VerticalAlignment = VerticalAlignment.Center };
+            var micRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 14, 0, 0) };
+            micRow.Children.Add(new TextBlock { Text = "\uE720", FontFamily = Kit.Glyphs, FontSize = 15, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) });
+            micRow.Children.Add(meter);
+            var micNote = new TextBlock { Text = "Say something: the bar moves when the microphone hears you", FontSize = 12, Foreground = Kit.DimText, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 6, 0, 0) };
+            meter.Failed += err => { micNote.Text = err; micNote.Foreground = new SolidColorBrush(Color.FromRgb(0xFF, 0x8A, 0x80)); };
+            stack.Children.Add(micRow);
+            stack.Children.Add(micNote);
+            meter.Start();
+        }
         var w = new Window { SizeToContent = SizeToContent.WidthAndHeight, Content = new Border { Background = Kit.BarBrush, CornerRadius = new CornerRadius(18), Child = stack } };
         Floating.Prepare(w, true);
         w.ContentRendered += (_, _) =>
@@ -91,13 +114,14 @@ internal static class Countdown
                 for (int i = 0; i < 10; i++)
                 {
                     await Task.Delay(100);
-                    if (KeyDown(VK_ESCAPE)) return false;
+                    if (KeyDown(VK_ESCAPE) || stop.IsCancellationRequested) return false;
                 }
             }
             return true;
         }
         finally
         {
+            meter?.Stop();
             w.Close();
             await Task.Delay(60);         // let it leave the screen before the first frame
         }
@@ -128,6 +152,8 @@ internal sealed class RecordingBar : Window
         row.Children.Add(Kit.Button(pauseGlyph, "Pause or resume", TogglePause));
         row.Children.Add(Kit.GlyphButton("", $"Stop and review ({stopKey})", () => StopClicked?.Invoke()));
         row.Children.Add(Kit.GlyphButton("", "Throw this recording away", () => DiscardClicked?.Invoke()));
+        row.Children.Add(Kit.IconButton(Icons.Pen, "Draw on the screen: your drawing is part of the video, the tools aren't" +
+                                                   (string.IsNullOrEmpty(app.Settings.HotkeyDraw) ? "" : $" ({Hotkey.Parse(app.Settings.HotkeyDraw)})"), app.ToggleDraw));
         row.Children.Add(Kit.Separator());
         var s = app.Settings;
         row.Children.Add(Indicator("", s.RecordSystemAudio, s.RecordSystemAudio ? "Recording the computer's sound" : "Not recording the computer's sound"));
@@ -163,6 +189,9 @@ internal sealed class RecordingBar : Window
         Child = new TextBlock { Text = glyph, FontFamily = Kit.Glyphs, FontSize = 14, Foreground = on ? Brushes.White : Kit.EdgeBrush, VerticalAlignment = VerticalAlignment.Center },
         ToolTip = tip, Padding = new Thickness(5, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center, Background = Brushes.Transparent,
     };
+
+    /// <summary>Back on top of other always-on-top windows (the drawing window opened over it).</summary>
+    public void Raise() => SetWindowPos(new WindowInteropHelper(this).Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
     public void TogglePause()
     {
@@ -223,7 +252,7 @@ internal sealed class RecordingWindow : Window
         controls.Children.Add(play);
         DockPanel.SetDock(timeText, Dock.Left);
         controls.Children.Add(timeText);
-        var trimHelp = new TextBlock { Text = "Drag the ends of the bar to trim  ·  I / O set start / end at the playhead", FontSize = 12, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
+        var trimHelp = new TextBlock { Text = "Drag the ends of the bar to trim  ·  I / O set start / end  ·  X cuts out a part", FontSize = 12, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
         trimHelp.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
         controls.Children.Add(trimHelp);
         bottom.Children.Add(trim);
@@ -265,12 +294,13 @@ internal sealed class RecordingWindow : Window
         actions.Children.Add(Kit.IconButton(Icons.FloppyAs, "Save as: choose where and the name (Ctrl+Shift+S)", () => Do(SaveAsAsync)));
         actions.Children.Add(Kit.IconButton(Icons.Copy, "Copy the video file, to paste into a folder, chat or email (Ctrl+C)", () => Do(CopyFileAsync)));
         actions.Children.Add(Kit.IconButton(Icons.Player, "Open it in your video player", () => Now(OpenInPlayer)));
-        actions.Children.Add(Kit.Chip("GIF", "Save the kept part as an animated GIF", () => Now(() => Export(ExportKind.Gif))));
-        actions.Children.Add(Kit.Chip("WebM", "Save the kept part as a WebM video", () => Now(() => Export(ExportKind.Webm))));
+        actions.Children.Add(Kit.Chip("GIF", "Save the kept part as an animated GIF", () => Do(() => ExportAsync(ExportKind.Gif))));
+        actions.Children.Add(Kit.Chip("WebM", "Save the kept part as a WebM video", () => Do(() => ExportAsync(ExportKind.Webm))));
         actions.Children.Add(Kit.Separator());
         actions.Children.Add(Kit.IconButton(Icons.TrimStart, "Start the kept part here, at the playhead (I)", () => Now(TrimHereStart)));
         actions.Children.Add(Kit.IconButton(Icons.TrimEnd, "End the kept part here, at the playhead (O)", () => Now(TrimHereEnd)));
-        actions.Children.Add(Kit.IconButton(Icons.KeepAll, "Keep it all (undo the trim)", () => Now(KeepAll)));
+        actions.Children.Add(Kit.IconButton(Icons.Scissors, "Cut out a part, starting at the playhead (X): drag its red ends to change it, right-click it to put it back", () => Now(CutHere)));
+        actions.Children.Add(Kit.IconButton(Icons.KeepAll, "Keep it all (undo the trim and the cuts)", () => Now(KeepAll)));
         actions.Children.Add(Kit.Separator());
         actions.Children.Add(Kit.IconButton(Icons.Trash, "Discard: throw this recording away", () => Now(Discard)));
         actions.Children.Add(Kit.Separator());
@@ -282,8 +312,8 @@ internal sealed class RecordingWindow : Window
             MenuHead("_File",
                 Item("_Save", "Ctrl+S", () => Do(() => SaveAsync(null)), Icons.Floppy),
                 Item("Save _as…", "Ctrl+Shift+S", () => Do(SaveAsAsync), Icons.FloppyAs),
-                Item("Save as _GIF…", null, () => Now(() => Export(ExportKind.Gif))),
-                Item("Save as _WebM…", null, () => Now(() => Export(ExportKind.Webm))),
+                Item("Save as _GIF…", null, () => Do(() => ExportAsync(ExportKind.Gif))),
+                Item("Save as _WebM…", null, () => Do(() => ExportAsync(ExportKind.Webm))),
                 new Separator(),
                 Item("_Copy the video file", "Ctrl+C", () => Do(CopyFileAsync), Icons.Copy),
                 Item("_Open in your video player", null, () => Now(OpenInPlayer), Icons.Player),
@@ -295,6 +325,10 @@ internal sealed class RecordingWindow : Window
             MenuHead("_Trim",
                 Item("_Start here", "I", () => Now(TrimHereStart), Icons.TrimStart),
                 Item("_End here", "O", () => Now(TrimHereEnd), Icons.TrimEnd),
+                new Separator(),
+                Item("_Cut out a part here", "X", () => Now(CutHere), Icons.Scissors),
+                Item("_Put back the parts cut out", null, () => Now(() => { trim.ClearCuts(); status.Text = "Nothing is cut out now."; })),
+                new Separator(),
                 Item("_Keep it all", null, () => Now(KeepAll), Icons.KeepAll)),
             MenuHead("_Play",
                 Item("_Play or pause", "Space", () => Now(TogglePlay), Icons.Player),
@@ -319,6 +353,8 @@ internal sealed class RecordingWindow : Window
         player.MediaOpened += (_, _) =>
         {
             duration = player.NaturalDuration.HasTimeSpan ? player.NaturalDuration.TimeSpan : TimeSpan.Zero;
+            // The player doesn't always know how long a very short recording is (a fraction of a second); then the file says.
+            if (duration <= TimeSpan.Zero) duration = Info().Duration;
             trim.Duration = duration.TotalSeconds;
             trim.Start = 0; trim.End = duration.TotalSeconds;
             player.Pause();
@@ -331,9 +367,16 @@ internal sealed class RecordingWindow : Window
         player.Play();                     // loads the first frame
         trim.Seek += t => { player.Position = TimeSpan.FromSeconds(t); UpdateTime(); };
         trim.RangeChanged += () => { UpdateTime(); UpdateSizeNote(); };
+        trim.CutsChanged += () => { UpdateTime(); UpdateSizeNote(); };
         tick.Tick += (_, _) =>
         {
             if (playing && player.Position.TotalSeconds >= trim.End) { SetPlaying(false); player.Position = TimeSpan.FromSeconds(trim.End); }
+            // Playing skips what is cut out (it stops at a cut that runs to the end).
+            if (playing && trim.CutAt(player.Position.TotalSeconds) is { } cut)
+            {
+                if (cut.B < trim.End - 0.05) player.Position = TimeSpan.FromSeconds(cut.B);
+                else { SetPlaying(false); player.Position = TimeSpan.FromSeconds(Math.Max(trim.Start, cut.A)); }
+            }
             UpdateTime();
         };
         tick.Start();
@@ -344,11 +387,18 @@ internal sealed class RecordingWindow : Window
             tick.Stop();
             player.Close();
             // Kept when quitting the app and the copy to the video folder failed: then it's the only one.
-            if (saved || !app.Exiting) TempRecordings.Remove(file, EditedPath);
+            if (saved || !app.Exiting) TempRecordings.Remove(file, EditedPath, JoinedPath);
+            else TempRecordings.Remove(JoinedPath);
         };
     }
 
     bool Trimmed => duration > TimeSpan.Zero && (trim.Start > 0.05 || trim.End < duration.TotalSeconds - 0.05);
+
+    /// <summary>Trimmed, or a part cut out of the middle: saving makes a new file rather than copying the recording.</summary>
+    bool Edited => Trimmed || trim.HasCuts;
+
+    /// <summary>How long the kept part is (less what is cut out), in seconds.</summary>
+    double KeptNow => trim.HasCuts ? trim.KeptParts().Sum(p => p.B - p.A) : trim.End - trim.Start;
 
     /// <summary>The size limit for saved recordings in bytes (0: none).</summary>
     long Limit => app.Settings.VideoMaxMB > 0 ? (long)(app.Settings.VideoMaxMB * 1048576) : 0;
@@ -364,23 +414,73 @@ internal sealed class RecordingWindow : Window
         return video with { Duration = length };
     }
 
-    double KeptSeconds(VideoInfo info) => Trimmed ? trim.End - trim.Start : info.Duration.TotalSeconds;
+    double KeptSeconds(VideoInfo info) => Edited ? KeptNow : info.Duration.TotalSeconds;
 
     /// <summary>About how big the kept part is now (the recording's size in proportion to the part kept).</summary>
     long EstimatedBytes(VideoInfo info) =>
         info.Duration.TotalSeconds <= 0 ? fileBytes : (long)(fileBytes * Math.Min(1, KeptSeconds(info) / info.Duration.TotalSeconds));
 
-    void UpdateSizeNote()
+    void UpdateSizeNote() => sizeNote.Text = SizeNote(Limit);
+
+    /// <summary>How big the kept part is, and what saving does with a size limit of <paramref name="limit"/> bytes (0: none).</summary>
+    string SizeNote(long limit)
     {
-        if (duration <= TimeSpan.Zero) { sizeNote.Text = ""; return; }
+        if (duration <= TimeSpan.Zero) return "";
         var info = Info();
-        long est = EstimatedBytes(info), limit = Limit;
-        string part = Trimmed ? "The kept part is" : "It is";
-        if (limit <= 0) { sizeNote.Text = $"{part} about {SizeText.Bytes(est)}."; return; }
-        if (est <= limit * 0.95) { sizeNote.Text = $"{part} about {SizeText.Bytes(est)}: already under {SizeText.Bytes(limit)}."; return; }
+        long est = EstimatedBytes(info);
+        string part = Edited ? "The kept part is" : "It is";
+        if (limit <= 0) return $"{part} about {SizeText.Bytes(est)}.";
+        if (est <= limit * 0.95) return $"{part} about {SizeText.Bytes(est)}: already under {SizeText.Bytes(limit)}.";
         var plan = Mp4Fit.MakePlan(info, KeptSeconds(info), limit);
-        sizeNote.Text = $"{part} about {SizeText.Bytes(est)}. Saving re-encodes it to fit: {plan.Width} × {plan.Height}, {plan.Fps} fps" +
-                        (plan.Width != info.Width ? " (smaller picture: the limit is tight for this length)." : ".");
+        return $"{part} about {SizeText.Bytes(est)}. Saving re-encodes it to fit: {plan.Width} × {plan.Height}, {plan.Fps} fps" +
+               (plan.Width != info.Width ? " (smaller picture: the limit is tight for this length)." : ".");
+    }
+
+    /// <summary>
+    /// Before Save and Save as: a small window with "Keep the file under" and how big the video will be, so the limit can be
+    /// changed first. False when canceled. Its "Don't ask again" box turns it off (Settings › Recording turns it back on).
+    /// </summary>
+    bool AskSizeLimit()
+    {
+        if (!app.Settings.VideoAskLimit) return true;
+        SetPlaying(false);
+        var w = DialogKit.Make("Save recording", this, app);
+        var root = new StackPanel { Margin = new Thickness(22, 16, 22, 18), Width = 430 };
+        root.Children.Add(DialogKit.Heading("Keep the file under a size?"));
+        root.Children.Add(DialogKit.Dim("For upload limits, such as email or chat. A bigger video is re-encoded to fit as it is saved: " +
+                                        "lower bit rate and frame rate first, a smaller picture only if that isn't enough."));
+        double chosen = app.Settings.VideoMaxMB;
+        var note = DialogKit.Dim("", 13);
+        note.Margin = new Thickness(0, 10, 0, 0);
+        void ShowNote() => note.Text = SizeNote(chosen > 0 ? (long)(chosen * 1048576) : 0);
+        var box = new SizeLimitBox(SizeLimitBox.VideoPresetsMB, chosen, true, 0.5, 150);
+        box.Changed += v => { chosen = v; ShowNote(); };
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 16, 0, 0) };
+        row.Children.Add(new TextBlock { Text = "Keep the file under", FontSize = 13, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) });
+        row.Children.Add(box);
+        root.Children.Add(row);
+        root.Children.Add(note);
+        var dontAsk = DialogKit.Check("Don't ask again", false, 18);
+        root.Children.Add(dontAsk);
+        var back = DialogKit.Dim("You can turn this back on in Settings › Recording.");
+        back.Margin = new Thickness(28, 0, 0, 0);
+        root.Children.Add(back);
+        bool ok = false;
+        root.Children.Add(DialogKit.Buttons(w, "Save", () => { ok = true; w.DialogResult = true; }));
+        w.Content = root;
+        ShowNote();
+        w.ShowDialog();
+        if (!ok) return false;
+
+        if (Math.Abs(chosen - app.Settings.VideoMaxMB) > 1e-9)
+        {
+            app.Settings.VideoMaxMB = chosen;
+            limitBox.ShowValue(chosen);        // the same choice in this window
+            UpdateSizeNote();
+        }
+        if (dontAsk.IsChecked == true) app.Settings.VideoAskLimit = false;
+        app.Changed();
+        return true;
     }
 
     static string Fmt(double s) => TimeSpan.FromSeconds(Math.Max(0, s)).ToString(s >= 3600 ? @"h\:mm\:ss\.f" : @"m\:ss\.f");
@@ -388,8 +488,10 @@ internal sealed class RecordingWindow : Window
     void UpdateTime()
     {
         trim.Position = player.Position.TotalSeconds;
+        int parts = trim.HasCuts ? trim.KeptParts().Count : 1;
         timeText.Text = $"{Fmt(player.Position.TotalSeconds)} / {Fmt(duration.TotalSeconds)}" +
-                        (Trimmed ? $"   ·   keeping {Fmt(trim.Start)} – {Fmt(trim.End)} ({Fmt(trim.End - trim.Start)})" : "");
+                        (trim.HasCuts ? $"   ·   keeping {Fmt(KeptNow)}" + (parts > 1 ? $" in {parts} parts" : "")
+                         : Trimmed ? $"   ·   keeping {Fmt(trim.Start)} – {Fmt(trim.End)} ({Fmt(trim.End - trim.Start)})" : "");
     }
 
     void SetPlaying(bool on)
@@ -404,7 +506,8 @@ internal sealed class RecordingWindow : Window
         if (!playing)
         {
             double p = player.Position.TotalSeconds;
-            if (p < trim.Start || p >= trim.End - 0.05) player.Position = TimeSpan.FromSeconds(trim.Start);
+            if (p < trim.Start || p >= trim.End - 0.05) player.Position = TimeSpan.FromSeconds(p = trim.Start);
+            if (trim.CutAt(p) is { } cut && cut.B < trim.End - 0.05) player.Position = TimeSpan.FromSeconds(cut.B);
         }
         SetPlaying(!playing);
     }
@@ -418,6 +521,7 @@ internal sealed class RecordingWindow : Window
             case Key.Space: TogglePlay(); break;
             case Key.I: TrimHereStart(); break;
             case Key.O: TrimHereEnd(); break;
+            case Key.X when !ctrl: CutHere(); break;
             case Key.Home: GoToStart(); break;
             case Key.End: GoToEnd(); break;
             case Key.Left: Step(ctrl ? -1 : -1 / 30.0); break;
@@ -433,7 +537,23 @@ internal sealed class RecordingWindow : Window
 
     void TrimHereStart() { trim.Start = Math.Min(player.Position.TotalSeconds, trim.End - 0.2); UpdateTime(); UpdateSizeNote(); }
     void TrimHereEnd() { trim.End = Math.Max(player.Position.TotalSeconds, trim.Start + 0.2); UpdateTime(); UpdateSizeNote(); }
-    void KeepAll() { trim.Start = 0; trim.End = duration.TotalSeconds; UpdateTime(); UpdateSizeNote(); }
+    void KeepAll() { trim.ClearCuts(); trim.Start = 0; trim.End = duration.TotalSeconds; UpdateTime(); UpdateSizeNote(); }
+
+    /// <summary>Cuts out a part starting at the playhead (a few seconds, less for a short recording); its red ends can be dragged.</summary>
+    void CutHere()
+    {
+        if (duration <= TimeSpan.Zero) return;
+        SetPlaying(false);
+        double a = Math.Max(player.Position.TotalSeconds, trim.Start);
+        double len = Math.Clamp((trim.End - trim.Start) * 0.15, 0.5, 5);
+        double b = Math.Min(a + len, trim.End);
+        if (trim.CutAt(a) != null || !trim.AddCut(a, b))
+        {
+            status.Text = "Move the playhead into the kept part first: a cut starts at the playhead.";
+            return;
+        }
+        status.Text = "The red part is cut out. Drag its ends to change it; right-click it to put it back.";
+    }
     void GoToStart() { player.Position = TimeSpan.FromSeconds(trim.Start); UpdateTime(); }
     void GoToEnd() { player.Position = TimeSpan.FromSeconds(trim.End); UpdateTime(); }
     void Step(double seconds) { player.Position += TimeSpan.FromSeconds(seconds); UpdateTime(); }
@@ -460,22 +580,22 @@ internal sealed class RecordingWindow : Window
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
             var info = Info();
             long limit = Limit;
+            var from = await SourceAsync();
             // Clearly too big: one re-encode straight from the recording (it trims as well).
-            if (limit > 0 && EstimatedBytes(info) > limit * 0.95) return await FitAsync(dest, limit, info);
-            if (!Trimmed) File.Copy(file, dest, true);
+            if (limit > 0 && EstimatedBytes(info) > limit * 0.95) return await FitAsync(dest, limit, from);
+            if (from.Whole) File.Copy(from.File, dest, true);
             else
             {
                 status.Text = "Trimming…";
                 progress.Visibility = Visibility.Visible;
                 progress.Value = 0;
-                var src = await StorageFile.GetFileFromPathAsync(file);
+                var src = await StorageFile.GetFileFromPathAsync(from.File);
                 var folder = await StorageFolder.GetFolderFromPathAsync(Path.GetDirectoryName(dest)!);
                 var dst = await folder.CreateFileAsync(Path.GetFileName(dest), CreationCollisionOption.ReplaceExisting);
-                await VideoTrim.RunAsync(src, dst, TimeSpan.FromSeconds(trim.Start), TimeSpan.FromSeconds(trim.End),
-                    pct => Dispatcher.BeginInvoke(() => progress.Value = pct));
+                await VideoTrim.RunAsync(src, dst, from.Start, from.End, pct => Dispatcher.BeginInvoke(() => progress.Value = pct));
             }
             // The estimate was close and the result came out over: fit it after all.
-            if (limit > 0 && new FileInfo(dest).Length > limit) return await FitAsync(dest, limit, info);
+            if (limit > 0 && new FileInfo(dest).Length > limit) return await FitAsync(dest, limit, from);
             return null;
         }
         finally
@@ -487,13 +607,44 @@ internal sealed class RecordingWindow : Window
         }
     }
 
-    async Task<string> FitAsync(string dest, long limit, VideoInfo info)
+    /// <summary>What saving starts from: the recording and the part kept, or (with parts cut out) the kept parts joined.</summary>
+    sealed record Source(string File, TimeSpan Start, TimeSpan End, VideoInfo Info, bool Whole);
+
+    string? joinedKey;          // the kept parts the joined file was made from
+
+    /// <summary>Where the kept parts are joined (beside the temporary recording, removed with it).</summary>
+    string JoinedPath => Path.Combine(Path.GetDirectoryName(file)!, Path.GetFileNameWithoutExtension(file) + " (joined).mp4");
+
+    async Task<Source> SourceAsync()
+    {
+        var info = Info();
+        if (!trim.HasCuts)
+            return Trimmed ? new Source(file, TimeSpan.FromSeconds(trim.Start), TimeSpan.FromSeconds(trim.End), info, false)
+                           : new Source(file, TimeSpan.Zero, info.Duration, info, true);
+        var parts = trim.KeptParts();
+        if (parts.Count == 0) throw new InvalidOperationException("nothing is left: every part is cut out. Right-click a red part to put it back.");
+        string key = string.Join(";", parts.Select(p => $"{p.A:0.000}-{p.B:0.000}"));
+        if (key != joinedKey || !File.Exists(JoinedPath))
+        {
+            status.Text = parts.Count > 1 ? "Joining the kept parts…" : "Cutting…";
+            progress.Visibility = Visibility.Visible;
+            progress.Value = 0;
+            await VideoJoin.RunAsync(file, JoinedPath, parts.Select(p => (TimeSpan.FromSeconds(p.A), TimeSpan.FromSeconds(p.B))).ToList(),
+                                     pct => Dispatcher.BeginInvoke(() => progress.Value = pct));
+            joinedKey = key;
+            Log.Write($"Recording: joined {parts.Count} kept part(s), {parts.Sum(p => p.B - p.A):0.0} s");
+        }
+        TimeSpan length;
+        using (var r = new MfReader(JoinedPath)) length = r.Duration;
+        return new Source(JoinedPath, TimeSpan.Zero, length, info with { Duration = length }, true);
+    }
+
+    async Task<string> FitAsync(string dest, long limit, Source from)
     {
         progress.Visibility = Visibility.Visible;
         progress.Value = 0;
-        var start = Trimmed ? TimeSpan.FromSeconds(trim.Start) : TimeSpan.Zero;
-        var end = Trimmed ? TimeSpan.FromSeconds(trim.End) : info.Duration;
-        var r = await Mp4Fit.RunAsync(file, dest, start, end, info, limit,
+        var info = from.Info;
+        var r = await Mp4Fit.RunAsync(from.File, dest, from.Start, from.End, info, limit,
             p => Dispatcher.BeginInvoke(() => progress.Value = p * 100),
             m => Dispatcher.BeginInvoke(() => status.Text = m), CancellationToken.None);
         if (!r.Fits)
@@ -506,6 +657,7 @@ internal sealed class RecordingWindow : Window
 
     async Task SaveAsync(string? path)
     {
+        if (path == null && !AskSizeLimit()) return;      // Save as asks before its file window
         string folder = app.Settings.VideoFolder;
         path ??= Unique(Path.Combine(folder, DefaultName()));
         string? note = await ProduceAsync(path);
@@ -516,6 +668,7 @@ internal sealed class RecordingWindow : Window
 
     async Task SaveAsAsync()
     {
+        if (!AskSizeLimit()) return;
         Directory.CreateDirectory(app.Settings.VideoFolder);
         var dlg = new Microsoft.Win32.SaveFileDialog
         {
@@ -533,7 +686,7 @@ internal sealed class RecordingWindow : Window
     {
         string path = file;
         string? note = null;
-        if (Trimmed || (Limit > 0 && fileBytes > Limit))
+        if (Edited || (Limit > 0 && fileBytes > Limit))
         {
             path = EditedPath;
             note = await ProduceAsync(path);
@@ -550,16 +703,34 @@ internal sealed class RecordingWindow : Window
         return path;
     }
 
-    /// <summary>Saves the kept part (between the trim handles) as a GIF or WebM.</summary>
-    void Export(ExportKind kind)
+    /// <summary>Saves the kept part (between the trim handles, less what is cut out) as a GIF or WebM.</summary>
+    async Task ExportAsync(ExportKind kind)
     {
         SetPlaying(false);
+        string from = file;
         var start = TimeSpan.FromSeconds(trim.Start);
         var info = Info();
         var length = info.Duration;
         var end = duration > TimeSpan.Zero ? TimeSpan.FromSeconds(trim.End) : length;
         if (end <= start) { start = TimeSpan.Zero; end = length; }
-        var dlg = new ExportDialog(app, kind, file, info, start, end, title) { Owner = this };
+        if (trim.HasCuts)
+        {
+            busy = true;
+            actions.IsEnabled = menuBar.IsEnabled = limitBox.IsEnabled = false;
+            try
+            {
+                var joined = await SourceAsync();
+                (from, start, end, info) = (joined.File, joined.Start, joined.End, joined.Info);
+            }
+            finally
+            {
+                busy = false;
+                actions.IsEnabled = menuBar.IsEnabled = limitBox.IsEnabled = true;
+                progress.Visibility = Visibility.Collapsed;
+                status.Text = "";
+            }
+        }
+        var dlg = new ExportDialog(app, kind, from, info, start, end, title) { Owner = this };
         if (dlg.ShowDialog() == true)
         {
             exported = true;
@@ -629,29 +800,132 @@ internal static class VideoTrim
     }
 }
 
-/// <summary>A timeline with a draggable start and end (the part to keep) and the playhead.</summary>
+/// <summary>Joins parts of a video into one file (cutting out what lies between them) with Windows' video editing.</summary>
+internal static class VideoJoin
+{
+    public static async Task RunAsync(string src, string dst, System.Collections.Generic.IReadOnlyList<(TimeSpan Start, TimeSpan End)> parts,
+                                      Action<double>? progress)
+    {
+        if (parts.Count == 0) throw new InvalidOperationException("Nothing is left to save: every part is cut out.");
+        var file = await StorageFile.GetFileFromPathAsync(src);
+        var comp = new Windows.Media.Editing.MediaComposition();
+        foreach (var (a, b) in parts)
+        {
+            var clip = await Windows.Media.Editing.MediaClip.CreateFromFileAsync(file);
+            var length = clip.OriginalDuration;
+            clip.TrimTimeFromStart = a < TimeSpan.Zero ? TimeSpan.Zero : a;
+            var fromEnd = length - b;
+            clip.TrimTimeFromEnd = fromEnd < TimeSpan.Zero ? TimeSpan.Zero : fromEnd;
+            comp.Clips.Add(clip);
+        }
+        // The same picture settings as the recording, and the sound spelled out (as VideoTrim does).
+        var from = await MediaEncodingProfile.CreateFromFileAsync(file);
+        var profile = MediaEncodingProfile.CreateMp4(VideoEncodingQuality.HD1080p);
+        profile.Video = from.Video;
+        profile.Audio = from.Audio == null ? null : AudioEncodingProperties.CreateAac(AudioCapture.Rate, 2, 160000);
+        var folder = await StorageFolder.GetFolderFromPathAsync(Path.GetDirectoryName(dst)!);
+        var outFile = await folder.CreateFileAsync(Path.GetFileName(dst), CreationCollisionOption.ReplaceExisting);
+        var op = comp.RenderToFileAsync(outFile, Windows.Media.Editing.MediaTrimmingPreference.Precise, profile);
+        if (progress != null) op.Progress = (_, pct) => progress(pct);
+        var result = await op;
+        if (result != TranscodeFailureReason.None) throw new InvalidOperationException($"Windows couldn't join the kept parts ({result}).");
+    }
+}
+
+/// <summary>
+/// A timeline with a draggable start and end (the part to keep), parts cut out of the middle (red, with ends of their
+/// own; right-click one to put it back) and the playhead.
+/// </summary>
 internal sealed class TrimBar : FrameworkElement
 {
+    public sealed class Cut { public double A, B; }
+
     public double Duration { get; set; }
+    public System.Collections.Generic.List<Cut> Cuts { get; } = new();
     double start, end, position;
-    public double Start { get => start; set { start = Math.Clamp(value, 0, Math.Max(0, end - 0.1)); InvalidateVisual(); RangeChanged?.Invoke(); } }
-    public double End { get => end; set { end = Math.Clamp(value, start + 0.1, Duration); InvalidateVisual(); RangeChanged?.Invoke(); } }
+    Cut? dragCut;
+    const double MinKept = 0.1;          // seconds: the start and end handles stay at least this far apart
+    public double Start { get => start; set { start = Math.Clamp(value, 0, Math.Max(0, end - MinKept)); InvalidateVisual(); RangeChanged?.Invoke(); } }
+    // A recording shorter than MinKept (or one whose length isn't known, 0) keeps all of it rather than failing.
+    public double End
+    {
+        get => end;
+        set { double max = Math.Max(0, Duration); end = Math.Clamp(value, Math.Min(start + MinKept, max), max); InvalidateVisual(); RangeChanged?.Invoke(); }
+    }
     public double Position { get => position; set { position = value; InvalidateVisual(); } }
     public event Action<double>? Seek;
     public event Action? RangeChanged;
-    int dragging;            // 0 none, 1 start, 2 end, 3 playhead
+    int dragging;            // 0 none, 1 start, 2 end, 3 playhead, 4 a cut's start, 5 a cut's end
 
     static readonly Brush Track = new SolidColorBrush(Color.FromArgb(0x40, 0x80, 0x80, 0x80));
     static readonly Brush Keep = new SolidColorBrush(Color.FromArgb(0x70, 0x2F, 0x6F, 0xE0));
     static readonly Brush Handle = new SolidColorBrush(Color.FromRgb(0x2F, 0x6F, 0xE0));
     static readonly Pen Head = new(Brushes.White, 2);
+    static readonly Brush CutFill = MakeHatch();
+    static readonly Brush CutHandle = new SolidColorBrush(Color.FromRgb(0xE5, 0x39, 0x35));
+
+    /// <summary>Red stripes: what is cut out.</summary>
+    static Brush MakeHatch()
+    {
+        var g = new DrawingGroup();
+        g.Children.Add(new GeometryDrawing(new SolidColorBrush(Color.FromArgb(0x90, 0x60, 0x10, 0x10)), null, new RectangleGeometry(new Rect(0, 0, 8, 8))));
+        g.Children.Add(new GeometryDrawing(null, new Pen(new SolidColorBrush(Color.FromRgb(0xE5, 0x39, 0x35)), 2), new LineGeometry(new Point(0, 8), new Point(8, 0))));
+        var b = new DrawingBrush(g) { TileMode = TileMode.Tile, Viewport = new Rect(0, 0, 8, 8), ViewportUnits = BrushMappingMode.Absolute, Stretch = Stretch.None };
+        b.Freeze();
+        return b;
+    }
+
+    /// <summary>A cut or the list of cuts changed.</summary>
+    public event Action? CutsChanged;
+
+    /// <summary>Cuts out [a, b]. False when that leaves (almost) nothing to cut.</summary>
+    public bool AddCut(double a, double b)
+    {
+        a = Math.Clamp(a, 0, Duration);
+        b = Math.Clamp(b, 0, Duration);
+        if (b - a < MinKept) return false;
+        Cuts.Add(new Cut { A = a, B = b });
+        InvalidateVisual();
+        CutsChanged?.Invoke();
+        return true;
+    }
+
+    public void ClearCuts()
+    {
+        if (Cuts.Count == 0) return;
+        Cuts.Clear();
+        InvalidateVisual();
+        CutsChanged?.Invoke();
+    }
+
+    /// <summary>The cut the time is in, if any.</summary>
+    public Cut? CutAt(double t) => Cuts.Find(c => t >= c.A && t < c.B);
+
+    /// <summary>The parts kept: from the start to the end, less what is cut out (cuts that overlap count once).</summary>
+    public System.Collections.Generic.List<(double A, double B)> KeptParts()
+    {
+        var parts = new System.Collections.Generic.List<(double, double)>();
+        double at = start;
+        foreach (var c in Cuts.OrderBy(c => c.A))
+        {
+            if (c.B <= at) continue;
+            if (c.A >= end) break;
+            if (c.A > at + 0.01) parts.Add((at, Math.Min(c.A, end)));
+            at = Math.Max(at, c.B);
+        }
+        if (end > at + 0.01) parts.Add((at, end));
+        return parts;
+    }
+
+    /// <summary>Some cut lies between the start and the end.</summary>
+    public bool HasCuts => Cuts.Any(c => c.B > start && c.A < end);
 
     public TrimBar()
     {
         Height = 44;
         Margin = new Thickness(0, 0, 0, 8);
         Cursor = Cursors.Hand;
-        ToolTip = "Drag the blue ends to trim; click to jump";
+        ToolTip = "Drag the blue ends to trim; click to jump. Red parts are cut out: drag their ends, right-click one to put it back.";
     }
 
     double X(double t) => Duration <= 0 ? 0 : 8 + (ActualWidth - 16) * t / Duration;
@@ -664,16 +938,36 @@ internal sealed class TrimBar : FrameworkElement
         if (Duration <= 0) return;
         double a = X(start), b = X(end);
         dc.DrawRectangle(Keep, null, new Rect(a, 10, Math.Max(0, b - a), h - 20));
+        foreach (var c in Cuts)
+        {
+            double ca = X(c.A), cb = X(c.B);
+            dc.DrawRectangle(CutFill, null, new Rect(ca, 10, Math.Max(0, cb - ca), h - 20));
+            dc.DrawRoundedRectangle(CutHandle, null, new Rect(ca - 3, 7, 6, h - 14), 2, 2);
+            dc.DrawRoundedRectangle(CutHandle, null, new Rect(cb - 3, 7, 6, h - 14), 2, 2);
+        }
         dc.DrawRoundedRectangle(Handle, null, new Rect(a - 5, 4, 10, h - 8), 3, 3);
         dc.DrawRoundedRectangle(Handle, null, new Rect(b - 5, 4, 10, h - 8), 3, 3);
         double p = X(position);
         dc.DrawLine(Head, new Point(p, 2), new Point(p, h - 2));
     }
 
+    /// <summary>The cut end under x: (the cut, true for its start).</summary>
+    (Cut cut, bool isStart)? CutEndAt(double x)
+    {
+        foreach (var c in Cuts)
+        {
+            if (Math.Abs(x - X(c.A)) < 7) return (c, true);
+            if (Math.Abs(x - X(c.B)) < 7) return (c, false);
+        }
+        return null;
+    }
+
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         double x = e.GetPosition(this).X;
-        dragging = Math.Abs(x - X(start)) < 10 ? 1 : Math.Abs(x - X(end)) < 10 ? 2 : 3;
+        dragCut = null;
+        if (CutEndAt(x) is var (cut, isStart)) { dragCut = cut; dragging = isStart ? 4 : 5; }
+        else dragging = Math.Abs(x - X(start)) < 10 ? 1 : Math.Abs(x - X(end)) < 10 ? 2 : 3;
         CaptureMouse();
         Move(x);
         e.Handled = true;
@@ -685,14 +979,29 @@ internal sealed class TrimBar : FrameworkElement
         else
         {
             double x = e.GetPosition(this).X;
-            Cursor = Math.Abs(x - X(start)) < 10 || Math.Abs(x - X(end)) < 10 ? Cursors.SizeWE : Cursors.Hand;
+            Cursor = CutEndAt(x) != null || Math.Abs(x - X(start)) < 10 || Math.Abs(x - X(end)) < 10 ? Cursors.SizeWE : Cursors.Hand;
         }
     }
 
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
     {
+        bool cutMoved = dragging is 4 or 5;
         dragging = 0;
+        dragCut = null;
         ReleaseMouseCapture();
+        if (cutMoved) CutsChanged?.Invoke();
+    }
+
+    /// <summary>Right-click a red part: puts it back.</summary>
+    protected override void OnMouseRightButtonUp(MouseButtonEventArgs e)
+    {
+        double t = T(e.GetPosition(this).X);
+        var c = CutEndAt(e.GetPosition(this).X)?.cut ?? CutAt(t);
+        if (c == null) return;
+        Cuts.Remove(c);
+        InvalidateVisual();
+        CutsChanged?.Invoke();
+        e.Handled = true;
     }
 
     void Move(double x)
@@ -703,6 +1012,8 @@ internal sealed class TrimBar : FrameworkElement
             case 1: Start = t; Seek?.Invoke(start); break;
             case 2: End = t; Seek?.Invoke(end); break;
             case 3: Seek?.Invoke(t); break;
+            case 4 when dragCut != null: dragCut.A = Math.Min(t, dragCut.B - MinKept); InvalidateVisual(); Seek?.Invoke(dragCut.A); break;
+            case 5 when dragCut != null: dragCut.B = Math.Max(t, dragCut.A + MinKept); InvalidateVisual(); Seek?.Invoke(dragCut.B); break;
         }
     }
 }

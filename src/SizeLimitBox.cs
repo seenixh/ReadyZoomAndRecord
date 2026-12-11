@@ -39,14 +39,7 @@ internal sealed class SizeLimitBox : StackPanel
         combo.Items.Add(new ComboBoxItem { Content = "No limit", Tag = 0.0 });
         foreach (var p in presets) combo.Items.Add(new ComboBoxItem { Content = Label(p), Tag = p });
         combo.Items.Add(new ComboBoxItem { Content = "Custom…", Tag = double.NaN });
-        var match = combo.Items.Cast<ComboBoxItem>().FirstOrDefault(i => i.Tag is double v && !double.IsNaN(v) && Math.Abs(v - current) < 0.001);
-        if (match != null) combo.SelectedItem = match;
-        else
-        {
-            combo.SelectedIndex = combo.Items.Count - 1;
-            box.Text = Label(current);
-            box.Visibility = Visibility.Visible;
-        }
+        Select(current);
         box.ToolTip = megabytes ? "A size such as 20, 20 MB or 750 KB" : "A size such as 300, 300 KB or 1.5 MB";
         combo.SelectionChanged += (_, _) =>
         {
@@ -74,6 +67,31 @@ internal sealed class SizeLimitBox : StackPanel
     }
 
     string Label(double v) => megabytes ? SizeText.Mb(v) : SizeText.Kb(v);
+
+    /// <summary>Shows a size chosen somewhere else, without raising <see cref="Changed"/>.</summary>
+    public void ShowValue(double v)
+    {
+        loading = true;
+        Value = v;
+        Select(v);
+        loading = false;
+    }
+
+    void Select(double v)
+    {
+        var match = combo.Items.Cast<ComboBoxItem>().FirstOrDefault(i => i.Tag is double t && !double.IsNaN(t) && Math.Abs(t - v) < 0.001);
+        if (match != null)
+        {
+            combo.SelectedItem = match;
+            box.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            combo.SelectedIndex = combo.Items.Count - 1;
+            box.Text = Label(v);
+            box.Visibility = Visibility.Visible;
+        }
+    }
 
     void Apply()
     {

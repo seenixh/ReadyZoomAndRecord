@@ -19,7 +19,11 @@ internal sealed class AudioCapture : IDisposable
     int readPos, count;
     double resamplePos = -1;                             // resampler position, relative to the previous input sample
     float prevL, prevR;
+    float peak;                                          // the loudest sample since TakePeak (for a level meter)
     public string? Error { get; private set; }
+
+    /// <summary>The loudest sample (0 to 1) since the last call.</summary>
+    public float TakePeak() { lock (gate) { float p = peak; peak = 0; return p; } }
     public string Name => loopback ? "system audio" : "microphone";
 
     public AudioCapture(bool loopback)
@@ -109,6 +113,8 @@ internal sealed class AudioCapture : IDisposable
                             {
                                 l = Sample(data, i * channels, isFloat, bits);
                                 r = channels > 1 ? Sample(data, i * channels + 1, isFloat, bits) : l;
+                                float a = Math.Max(Math.Abs(l), Math.Abs(r));
+                                if (a > peak) peak = a;
                             }
                             if (rate == Rate) { Push(l, r); continue; }
                             // Linear resampling: emit every output sample that falls between the previous and this input sample.

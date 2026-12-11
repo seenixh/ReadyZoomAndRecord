@@ -40,6 +40,7 @@ internal static class Icons
     public const string DeleteOne = "M8,1.8 A6.2,6.2 0 1 1 7.99,1.8 M5,8 H11";
     public const string TrimStart = "M4.5,2.5 V13.5 M7,8 H13.5 M10.5,5 L13.5,8 L10.5,11";
     public const string TrimEnd = "M11.5,2.5 V13.5 M2.5,8 H9 M6,5 L9,8 L6,11";
+    public const string Scissors = "M2.5,12 A2,2 0 1 1 6.5,12 A2,2 0 1 1 2.5,12 Z M9.5,12 A2,2 0 1 1 13.5,12 A2,2 0 1 1 9.5,12 Z M5.7,10.4 L11,2.5 M10.3,10.4 L5,2.5";
     public const string KeepAll = "M2.5,8 H13.5 M5,5.5 L2.5,8 L5,10.5 M11,5.5 L13.5,8 L11,10.5";
     public const string Player = "M5,3 L12.5,8 L5,13 Z";
     public const string Emoji = "M8,1.8 A6.2,6.2 0 1 1 7.99,1.8 M5.8,6.2 V6.9 M10.2,6.2 V6.9 M5,9.4 Q8,12.8 11,9.4";

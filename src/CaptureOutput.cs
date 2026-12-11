@@ -147,21 +147,25 @@ internal static class Output
         File.Move(tmp, path, true);
     }
 
-    /// <summary>The size limit for saved pictures in bytes (0: none).</summary>
-    public static long Limit(AppSettings s) => s.CaptureMaxKB > 0 ? (long)(s.CaptureMaxKB * 1024) : 0;
+    /// <summary>Scrolling and web page captures are saved at full size, whatever the size limit: made to fit, a tall
+    /// picture would shrink until its text couldn't be read.</summary>
+    public static bool FullSize(string? kind) => kind is "Scrolling" or "Web page";
+
+    /// <summary>The size limit for saved pictures in bytes (0: none, and none for scrolling captures).</summary>
+    public static long Limit(AppSettings s, string? kind = null) => s.CaptureMaxKB > 0 && !FullSize(kind) ? (long)(s.CaptureMaxKB * 1024) : 0;
 
     /// <summary>
     /// Writes the picture: with at most 256 colors when Settings says so (PNG, BMP, TIFF), made to fit the size limit
     /// when there is one (on a worker thread), and its path then copied when Settings says so. With "ask for the quality
     /// each time" on, a small window asks first; Cancel there throws <see cref="OperationCanceledException"/>.
     /// </summary>
-    static async Task<SavedPicture> WriteFittedAsync(BitmapSource bmp, string path, ImageFormat format, AppSettings s, Window? owner, bool mayAsk)
+    static async Task<SavedPicture> WriteFittedAsync(BitmapSource bmp, string path, ImageFormat format, AppSettings s, Window? owner, bool mayAsk, string? kind)
     {
         int quality = s.JpegQuality;
         bool reduce = s.Reduce256;
         if (mayAsk && s.AskQuality && format != ImageFormat.Gif)
         {
-            var q = QualityWindow.Ask(owner, bmp, format, s, path);
+            var q = QualityWindow.Ask(owner, bmp, format, s, path, kind);
             if (q == null) throw new OperationCanceledException();
             (quality, reduce) = q.Value;
         }
@@ -170,7 +174,7 @@ internal static class Output
             var source = Frozen(bmp);       // frozen here, on the picture's own thread, so the worker can read it
             bmp = await Task.Run(() => ImageFit.Reduce256(source));
         }
-        long limit = Limit(s);
+        long limit = Limit(s, kind);
         SavedPicture saved;
         if (limit <= 0)
         {
@@ -185,6 +189,7 @@ internal static class Output
             Log.Write($"Saved {Path.GetFileName(path)} under {limit / 1024} KB: {fit.Describe()} (from {fit.SourceWidth}x{fit.SourceHeight}, fits {fit.Fits})");
             saved = new SavedPicture(path, fit, limit);
         }
+        CaptureHistory.Add(path);
         return s.CopyPathAfterSave && CopyText(path) ? saved with { PathCopied = true } : saved;
     }
 
@@ -210,12 +215,12 @@ internal static class Output
         string folder = SaveFolder(s);
         Directory.CreateDirectory(folder);
         string path = Unique(folder, TakeName(s, kind, window, Extension(s.CaptureFormat)));
-        return WriteFittedAsync(bmp, path, s.CaptureFormat, s, owner, mayAsk);
+        return WriteFittedAsync(bmp, path, s.CaptureFormat, s, owner, mayAsk, kind);
     }
 
     /// <summary>Saves over a file saved before (the editor's Save after the first one), in that file's format.</summary>
-    public static Task<SavedPicture> SaveToAsync(BitmapSource bmp, AppSettings s, string path, Window? owner = null) =>
-        WriteFittedAsync(bmp, path, FormatFromPath(path, s.CaptureFormat), s, owner, true);
+    public static Task<SavedPicture> SaveToAsync(BitmapSource bmp, AppSettings s, string path, Window? owner = null, string? kind = null) =>
+        WriteFittedAsync(bmp, path, FormatFromPath(path, s.CaptureFormat), s, owner, true, kind);
 
     /// <summary>Asks where to save. Null when canceled.</summary>
     public static async Task<SavedPicture?> SaveAsAsync(BitmapSource bmp, AppSettings s, string kind, string? window, Window? owner, bool mayAsk = true)
@@ -225,14 +230,14 @@ internal static class Output
         var formats = new[] { ImageFormat.Png, ImageFormat.Jpeg, ImageFormat.Bmp, ImageFormat.Tiff, ImageFormat.Gif };
         var dlg = new Microsoft.Win32.SaveFileDialog
         {
-            Title = Limit(s) > 0 ? $"Save capture (kept under {SizeText.Kb(s.CaptureMaxKB)})" : "Save capture", InitialDirectory = folder,
+            Title = Limit(s, kind) > 0 ? $"Save capture (kept under {SizeText.Kb(s.CaptureMaxKB)})" : "Save capture", InitialDirectory = folder,
             FileName = TakeName(s, kind, window, Extension(s.CaptureFormat)),
             Filter = "PNG image|*.png|JPEG image|*.jpg;*.jpeg|Bitmap|*.bmp|TIFF image|*.tif;*.tiff|GIF image|*.gif",
             FilterIndex = Array.IndexOf(formats, s.CaptureFormat) + 1, AddExtension = true,
         };
         if (dlg.ShowDialog(owner) != true) return null;
         var fmt = FormatFromPath(dlg.FileName, formats[Math.Clamp(dlg.FilterIndex - 1, 0, formats.Length - 1)]);
-        try { return await WriteFittedAsync(bmp, dlg.FileName, fmt, s, owner, mayAsk); }
+        try { return await WriteFittedAsync(bmp, dlg.FileName, fmt, s, owner, mayAsk, kind); }
         catch (OperationCanceledException) { return null; }
     }
 

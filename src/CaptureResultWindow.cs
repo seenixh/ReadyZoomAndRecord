@@ -32,7 +32,7 @@ internal sealed class CaptureResultWindow : Window
     readonly TextBlock status = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
     readonly TextBlock sizeNote = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
     readonly Button openIn;
-    readonly UniformGrid tiles = new() { Columns = 4, Margin = new Thickness(-4, 12, -4, 0) };
+    readonly UniformGrid tiles = new() { Columns = 3, Margin = new Thickness(-4, 12, -4, 0) };
     int estimateToken;
     bool saving;
 
@@ -77,21 +77,31 @@ internal sealed class CaptureResultWindow : Window
         openIn = Tile("", "Open in  ▾", "O", ShowOpenIn);
         tiles.Children.Add(openIn);
         tiles.Children.Add(Tile("", "Copy text", "T", CopyText));
+        tiles.Children.Add(Tile("\uEA18", "Hide details", "H", HideDetails,
+            tip: "Hide details (H)\n\nFinds the email addresses, phone numbers and other long numbers (such as card or account numbers) " +
+                 "in the picture and pixelates them, so it can be shared without them.\n\nThe picture opens in the drawing window to show " +
+                 "what was covered: each pixelated box can be moved, resized or deleted, Pixelate (X) covers anything else, and Ctrl+Z " +
+                 "takes them all back. The text is read on this PC by Windows' own text recognition; nothing is sent anywhere. It can " +
+                 "miss things, so look over the rest before sharing."));
         tiles.Children.Add(Tile("", "Pin to screen", "P", Pin));
         root.Children.Add(tiles);
 
-        // Keep the file under a size (Settings › Capture has the same choice).
+        // Keep the file under a size (Settings › Capture has the same choice). Scrolling captures are saved at full
+        // size, so they only say how big the file will be.
         var limitRow = new DockPanel { Margin = new Thickness(0, 12, 0, 0) };
-        var limitLabel = new TextBlock { Text = "Keep the file under", FontSize = 13, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
-        var limit = new SizeLimitBox(SizeLimitBox.PicturePresetsKB, S.CaptureMaxKB, false, 10, 130)
+        if (!Output.FullSize(kind))
         {
-            ToolTip = "Save makes the picture fit: lower quality or fewer colors first, a smaller picture only if that isn't enough",
-        };
-        limit.Changed += v => { S.CaptureMaxKB = v; app.Changed(); UpdateEstimate(); };
-        DockPanel.SetDock(limitLabel, Dock.Left);
-        DockPanel.SetDock(limit, Dock.Left);
-        limitRow.Children.Add(limitLabel);
-        limitRow.Children.Add(limit);
+            var limitLabel = new TextBlock { Text = "Keep the file under", FontSize = 13, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+            var limit = new SizeLimitBox(SizeLimitBox.PicturePresetsKB, S.CaptureMaxKB, false, 10, 130)
+            {
+                ToolTip = "Save makes the picture fit: lower quality or fewer colors first, a smaller picture only if that isn't enough",
+            };
+            limit.Changed += v => { S.CaptureMaxKB = v; app.Changed(); UpdateEstimate(); };
+            DockPanel.SetDock(limitLabel, Dock.Left);
+            DockPanel.SetDock(limit, Dock.Left);
+            limitRow.Children.Add(limitLabel);
+            limitRow.Children.Add(limit);
+        }
         sizeNote.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
         limitRow.Children.Add(sizeNote);
         root.Children.Add(limitRow);
@@ -135,7 +145,7 @@ internal sealed class CaptureResultWindow : Window
     async void UpdateEstimate()
     {
         int token = ++estimateToken;
-        long limit = Output.Limit(S);
+        long limit = Output.Limit(S, kind);
         var fmt = S.CaptureFormat;
         string f = fmt.ToString().ToUpperInvariant();
         sizeNote.Text = limit > 0 ? "Working out the size…" : "";
@@ -143,7 +153,8 @@ internal sealed class CaptureResultWindow : Window
         {
             var r = await ImageFit.RunAsync(image, fmt, S.JpegQuality, limit > 0 ? limit : long.MaxValue);
             if (token != estimateToken) return;
-            sizeNote.Text = limit <= 0 ? $"{f} file: about {SizeText.Bytes(r.Bytes.Length)}"
+            sizeNote.Text = limit <= 0 ? $"{f} file: about {SizeText.Bytes(r.Bytes.Length)}" +
+                    (Output.FullSize(kind) && S.CaptureMaxKB > 0 ? ", at full size (scrolling captures skip the size limit)" : "")
                 : !r.Changed ? $"Fits as it is: {f}, {SizeText.Bytes(r.Bytes.Length)}"
                 : r.Fits ? $"Save makes it fit: {f}, {r.Describe()}"
                 : $"Can't get under {SizeText.Bytes(limit)}; smallest is {r.Describe()}";
@@ -155,16 +166,20 @@ internal sealed class CaptureResultWindow : Window
         }
     }
 
-    Button Tile(string glyph, string text, string keys, Action click, bool accent = false)
+    Button Tile(string glyph, string text, string keys, Action click, bool accent = false, string? tip = null)
     {
         var stack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
         stack.Children.Add(new TextBlock { Text = glyph, FontFamily = Kit.Glyphs, FontSize = 20, HorizontalAlignment = HorizontalAlignment.Center });
         stack.Children.Add(new TextBlock { Text = text, FontSize = 13, Margin = new Thickness(0, 6, 0, 0), HorizontalAlignment = HorizontalAlignment.Center });
-        var b = new Button { Content = stack, Height = 70, Margin = new Thickness(4), HorizontalAlignment = HorizontalAlignment.Stretch, ToolTip = $"{text.TrimEnd('▾', ' ')} ({keys})" };
+        var b = new Button { Content = stack, Height = 70, Margin = new Thickness(4), HorizontalAlignment = HorizontalAlignment.Stretch, ToolTip = tip == null ? $"{text.TrimEnd('▾', ' ')} ({keys})" : WrappedTip(tip) };
         if (accent && TryFindResource("AccentButtonStyle") is Style st) b.Style = st;
         b.Click += (_, _) => Run(click);
         return b;
     }
+
+    /// <summary>A tooltip for a longer explanation: wrapped to a readable width instead of one long line.</summary>
+    internal static ToolTip WrappedTip(string text) =>
+        new() { Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, MaxWidth = 340 } };
 
     void Run(Action a)
     {
@@ -187,6 +202,7 @@ internal sealed class CaptureResultWindow : Window
             Key.D or Key.E when mods == ModifierKeys.None => Edit,
             Key.O when mods == ModifierKeys.None => ShowOpenIn,
             Key.T when mods == ModifierKeys.None => CopyText,
+            Key.H when mods == ModifierKeys.None => HideDetails,
             Key.P when mods == ModifierKeys.None => Pin,
             _ => null,
         };
@@ -206,7 +222,7 @@ internal sealed class CaptureResultWindow : Window
         tiles.IsEnabled = false;
         try
         {
-            if (!ask && Output.Limit(S) > 0) status.Text = $"Saving under {SizeText.Kb(S.CaptureMaxKB)}…";
+            if (!ask && Output.Limit(S, kind) > 0) status.Text = $"Saving under {SizeText.Kb(S.CaptureMaxKB)}…";
             var saved = ask ? await Output.SaveAsAsync(image, S, kind, windowTitle, this) : await Output.SaveAsync(image, S, kind, windowTitle, this);
             if (saved == null) return;
             app.NotifySaved(saved);
@@ -232,9 +248,15 @@ internal sealed class CaptureResultWindow : Window
         catch (Exception ex) { Log.Error("print", ex); status.Text = "Couldn't print: " + ex.Message; }
     }
 
-    void Edit()
+    void Edit() => Edit(false);
+
+    /// <summary>Opens the drawing window with the emails and phone numbers in the picture already pixelated.</summary>
+    void HideDetails() => Edit(true);
+
+    void Edit(bool hideDetails)
     {
         var ed = new ImageEditorWindow(app, image) { Owner = this };
+        if (hideDetails) ed.ContentRendered += (_, _) => _ = ed.HideDetailsAsync();
         if (ed.ShowDialog() == true && ed.Result != null)
         {
             image = ed.Result;
@@ -356,10 +378,13 @@ internal sealed class ImageEditorWindow : Window
     string? savedPath;
     bool saving, closeAnyway;
 
-    public ImageEditorWindow(App app, BitmapSource source, bool standalone = false, string kind = "Region", string? windowTitle = null)
+    readonly bool fromFile;           // opened from a saved file (Recent): closing it unchanged asks nothing
+
+    public ImageEditorWindow(App app, BitmapSource source, bool standalone = false, string kind = "Region", string? windowTitle = null, bool fromFile = false)
     {
         this.app = app;
         this.standalone = standalone;
+        this.fromFile = fromFile;
         this.kind = kind;
         this.windowTitle = windowTitle;
         src = source;
@@ -422,6 +447,13 @@ internal sealed class ImageEditorWindow : Window
         actions.Children.Add(Kit.Separator());
         actions.Children.Add(Kit.IconButton(Icons.DeleteOne, "Delete the selected drawing (Delete)", ann.DeleteSelected));
         actions.Children.Add(Kit.IconButton(Icons.Trash, "Erase all drawings", ann.ClearAll));
+        actions.Children.Add(Kit.Separator());
+        var hideBtn = Kit.GlyphButton("\uEA18", "", () => _ = HideDetailsAsync(), 15);
+        hideBtn.ToolTip = CaptureResultWindow.WrappedTip(
+            "Hide personal details (Ctrl+H)\n\nFinds the email addresses, phone numbers and other long numbers (such as card or " +
+            "account numbers) in the picture and pixelates them. Each pixelated box can be moved, resized or deleted, and Ctrl+Z " +
+            "takes them all back. The text is read on this PC; nothing is sent anywhere. It can miss things, so look over the rest.");
+        actions.Children.Add(hideBtn);
         if (standalone)
         {
             actions.Children.Add(Kit.Separator());
@@ -671,7 +703,8 @@ internal sealed class ImageEditorWindow : Window
         var edit = MenuHead("_Edit",
             Item("_Undo", "Ctrl+Z", ann.Undo, Icons.Undo),
             Item("_Redo", "Ctrl+Y", ann.Redo, Icons.Redo),
-            new Separator(), delete, eraseAll);
+            new Separator(), delete, eraseAll,
+            new Separator(), Item("_Hide personal details (emails, phone numbers)", "Ctrl+H", () => _ = HideDetailsAsync()));
         edit.SubmenuOpened += (_, _) => { delete.IsEnabled = ann.HasSelection; eraseAll.IsEnabled = ann.HasDrawings; };
 
         var tools = MenuHead("_Tools");
@@ -793,6 +826,7 @@ internal sealed class ImageEditorWindow : Window
             Key.C when ctrl && !shift => Copy,
             Key.S when ctrl && standalone => () => _ = SaveAsync(shift),
             Key.P when ctrl => Print,
+            Key.H when ctrl && !shift => () => _ = HideDetailsAsync(),
             Key.S when ctrl => Done,
             Key.Enter when ctrl && !standalone => Done,
             Key.OemPlus or Key.Add when ctrl => () => ZoomAt(viewZoom * 1.25),
@@ -837,6 +871,30 @@ internal sealed class ImageEditorWindow : Window
         zoomText.Text = $"{viewZoom * k * 100:0}%";
         RenderOptions.SetBitmapScalingMode(img, viewZoom * k >= 2 ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
         ann.RefreshAttributes();
+    }
+
+    bool hiding;
+
+    /// <summary>
+    /// Finds the email addresses and phone numbers in the picture (Windows' own text recognition, on this computer) and
+    /// pixelates them. Each is a pixelated area that can be moved, resized or deleted; Undo takes them all back.
+    /// </summary>
+    public async Task HideDetailsAsync()
+    {
+        if (hiding) return;
+        hiding = true;
+        Toast("Looking for email addresses and phone numbers…", 30);
+        try
+        {
+            var found = await PersonalDetails.FindAsync(Shown);
+            if (found == null) { Toast("Windows has no text-recognition language installed (Settings › Time & language › Language).", 4); return; }
+            int n = ann.AddPixelAreas(found.Select(f => f.Area));
+            Toast(n == 0 ? "No email addresses or phone numbers found. Use Pixelate (X) for anything else private."
+                         : $"Pixelated {PersonalDetails.Describe(found)}. Check the rest; Ctrl+Z takes them back.", n == 0 ? 3.5 : 4.5);
+            Log.Write($"Hide personal details: {PersonalDetails.Describe(found)} in a {Shown.PixelWidth}x{Shown.PixelHeight} picture");
+        }
+        catch (Exception ex) { Log.Error("hide details", ex); Toast("Couldn't read the picture: " + ex.Message, 4); }
+        finally { hiding = false; }
     }
 
     void Toast(string text, double seconds)
@@ -1332,7 +1390,7 @@ internal sealed class ImageEditorWindow : Window
         {
             var bmp = Flatten();
             var saved = ask ? await Output.SaveAsAsync(bmp, S, kind, windowTitle, this)
-                : savedPath != null ? await Output.SaveToAsync(bmp, S, savedPath, this)
+                : savedPath != null ? await Output.SaveToAsync(bmp, S, savedPath, this, kind)
                 : await Output.SaveAsync(bmp, S, kind, windowTitle, this);
             if (saved == null) return false;
             savedPath = saved.Path;
@@ -1382,6 +1440,7 @@ internal sealed class ImageEditorWindow : Window
         if (!standalone || closeAnyway || app.Exiting) return;
         ann.CommitText();
         if (savedPath != null && ann.LastChange == savedAt) return;
+        if (fromFile && savedPath == null && ann.LastChange == null) return;     // the file is already saved, and unchanged
         var r = MessageBox.Show(this, savedPath == null ? "Save this picture before closing?" : "Save your changes before closing?",
             "Ready Zoom and Record", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
         if (r == MessageBoxResult.No) return;

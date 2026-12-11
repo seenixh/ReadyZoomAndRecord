@@ -22,6 +22,10 @@ internal sealed class SettingsWindow : Window
     readonly ScrollViewer scroller = new() { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
     readonly List<(string name, string glyph, Func<FrameworkElement> build)> pages;
     readonly List<Action> hotkeyRefreshers = new();
+    // Each control on the page shown, set again from the settings: a setting can change while this window is open
+    // (a "Don't ask again" box, a size picked in a recording window…).
+    readonly List<Action> syncers = new();
+    bool syncing;
     readonly Button tryLive;
 
     public static string Version =>
@@ -107,7 +111,13 @@ internal sealed class SettingsWindow : Window
         app.HotkeysChanged += RefreshHotkeys;
         app.LiveStateChanged += RefreshLiveButton;
         app.UpdateFound += UpdateFound;
-        Closed += (_, _) => { app.HotkeysChanged -= RefreshHotkeys; app.LiveStateChanged -= RefreshLiveButton; app.UpdateFound -= UpdateFound; };
+        app.SettingsChanged += ChangedElsewhere;
+        Activated += (_, _) => Sync();
+        Closed += (_, _) =>
+        {
+            app.HotkeysChanged -= RefreshHotkeys; app.LiveStateChanged -= RefreshLiveButton; app.UpdateFound -= UpdateFound;
+            app.SettingsChanged -= ChangedElsewhere;
+        };
         StateChanged += (_, _) =>
         {
             if (WindowState == WindowState.Minimized && S.MinimizeToTray)
@@ -148,6 +158,7 @@ internal sealed class SettingsWindow : Window
     void ShowPage()
     {
         hotkeyRefreshers.Clear();
+        syncers.Clear();
         nameExample = null;
         onUpdateFound = null;
         int i = Math.Max(0, nav.SelectedIndex);
@@ -156,6 +167,19 @@ internal sealed class SettingsWindow : Window
     }
 
     void RefreshHotkeys() { foreach (var r in hotkeyRefreshers) r(); }
+
+    /// <summary>A setting changed somewhere else (changes made here come while this window is the active one).</summary>
+    void ChangedElsewhere() { if (!IsActive) Sync(); }
+
+    /// <summary>Sets the controls on the page shown from the settings, without changing (or saving) anything.</summary>
+    void Sync()
+    {
+        if (syncing) return;
+        syncing = true;
+        try { foreach (var s in syncers) s(); }
+        catch (Exception ex) { Log.Error("settings sync", ex); }
+        finally { syncing = false; }
+    }
 
     void RefreshLiveButton() =>
         tryLive.Content = LiveZoom.Active is { Stopping: false } ? "Stop live zoom" : "Try live zoom";
@@ -174,6 +198,25 @@ internal sealed class SettingsWindow : Window
         p.Children.Add(new TextBlock { Text = title, FontSize = 28, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 6) });
         p.Children.Add(Secondary(new TextBlock { Text = intro, FontSize = 14, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 18) }));
         return p;
+    }
+
+    /// <summary>A caution box: an icon, a bold line and an explanation, for something to know before changing settings.</summary>
+    static Border Warning(string title, string text)
+    {
+        var icon = new TextBlock { Text = "\uE7BA", FontFamily = Kit.Glyphs, FontSize = 18, Margin = new Thickness(0, 1, 14, 0), VerticalAlignment = VerticalAlignment.Top };
+        icon.SetResourceReference(TextBlock.ForegroundProperty, "SystemFillColorCautionBrush");
+        var words = new StackPanel();
+        words.Children.Add(new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+        words.Children.Add(new TextBlock { Text = text, FontSize = 13, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) });
+        var dock = new DockPanel();
+        DockPanel.SetDock(icon, Dock.Left);
+        dock.Children.Add(icon);
+        dock.Children.Add(words);
+        var box = new Border { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), Padding = new Thickness(16, 12, 16, 12), Margin = new Thickness(0, 0, 0, 18), Child = dock };
+        box.SetResourceReference(Border.BackgroundProperty,
+            Application.Current?.TryFindResource("SystemFillColorCautionBackgroundBrush") != null ? "SystemFillColorCautionBackgroundBrush" : "CardBackgroundFillColorDefaultBrush");
+        box.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+        return box;
     }
 
     static TextBlock Heading(string text) =>
@@ -221,7 +264,11 @@ internal sealed class SettingsWindow : Window
     FrameworkElement Toggle(string title, string? desc, Func<bool> get, Action<bool> set, Action? after = null)
     {
         var cb = new CheckBox { IsChecked = get(), MinWidth = 0, Content = null };
-        cb.Click += (_, _) => { set(cb.IsChecked == true); (after ?? app.Changed)(); };
+        // Checked and Unchecked rather than Click, so keyboard and screen readers (UI Automation) change the setting too.
+        void OnChange(object? _, RoutedEventArgs __) { if (syncing) return; set(cb.IsChecked == true); (after ?? app.Changed)(); }
+        cb.Checked += OnChange;
+        cb.Unchecked += OnChange;
+        syncers.Add(() => { bool v = get(); if (cb.IsChecked != v) cb.IsChecked = v; });
         return Row(title, desc, cb);
     }
 
@@ -236,10 +283,12 @@ internal sealed class SettingsWindow : Window
         var value = new TextBlock { Text = format(sl.Value), MinWidth = 64, TextAlignment = TextAlignment.Right, VerticalAlignment = VerticalAlignment.Center, FontSize = 14 };
         sl.ValueChanged += (_, _) =>
         {
-            set(sl.Value);
             value.Text = format(sl.Value);
+            if (syncing) return;
+            set(sl.Value);
             (after ?? app.Changed)();
         };
+        syncers.Add(() => { double v = get(); if (Math.Abs(sl.Value - v) > 1e-9) sl.Value = v; });
         var panel = new StackPanel { Orientation = Orientation.Horizontal };
         panel.Children.Add(sl);
         panel.Children.Add(value);
@@ -259,8 +308,15 @@ internal sealed class SettingsWindow : Window
         }
         cb.SelectionChanged += (_, _) =>
         {
-            if (cb.SelectedItem is ComboBoxItem { Tag: T v }) { set(v); (after ?? app.Changed)(); }
+            if (!syncing && cb.SelectedItem is ComboBoxItem { Tag: T v }) { set(v); (after ?? app.Changed)(); }
         };
+        syncers.Add(() =>
+        {
+            var now = get();
+            if (cb.SelectedItem is ComboBoxItem { Tag: T shown } && EqualityComparer<T>.Default.Equals(shown, now)) return;
+            foreach (ComboBoxItem item in cb.Items)
+                if (item.Tag is T v && EqualityComparer<T>.Default.Equals(v, now)) { cb.SelectedItem = item; break; }
+        });
         return Row(title, desc, cb, note);
     }
 
@@ -365,6 +421,38 @@ internal sealed class SettingsWindow : Window
         return p;
     }
 
+    /// <summary>Test the microphone: a level meter for 20 seconds (or until Stop), so you can see it hears you. Nothing is recorded.</summary>
+    FrameworkElement MicTestRow()
+    {
+        var meter = new MicMeter { Width = 180, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0), Visibility = Visibility.Collapsed };
+        var button = new Button { Content = "Test", MinWidth = 76 };
+        var note = Secondary(new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap });
+        var stopAt = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
+        void Stop()
+        {
+            stopAt.Stop();
+            meter.Stop();
+            meter.Visibility = Visibility.Collapsed;
+            button.Content = "Test";
+        }
+        stopAt.Tick += (_, _) => Stop();
+        meter.Failed += err => { Stop(); note.Text = err + " Check Windows Settings › Privacy & security › Microphone, and Sound › Input."; };
+        button.Click += (_, _) =>
+        {
+            if (meter.Running) { Stop(); return; }
+            note.Text = "";
+            meter.Visibility = Visibility.Visible;
+            meter.Start();
+            button.Content = "Stop";
+            stopAt.Start();
+        };
+        meter.Unloaded += (_, _) => Stop();
+        var control = new StackPanel { Orientation = Orientation.Horizontal };
+        control.Children.Add(meter);
+        control.Children.Add(button);
+        return Row("Test the microphone", "Talk and watch the bar: green is a good level, red is too loud. Nothing is recorded; it stops after 20 seconds.", control, note);
+    }
+
     FrameworkElement FolderRow(string title, string desc, Func<string> get, Action<string> set)
     {
         var folder = Secondary(new TextBlock { Text = get(), FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) });
@@ -384,7 +472,7 @@ internal sealed class SettingsWindow : Window
 
     FrameworkElement BuildCapture()
     {
-        var p = Page("Screen capture", $"Click the tray icon (or press {Key(S.HotkeyCaptureMenu)}) for every kind of capture. Afterwards a menu offers save, save as, copy, print, draw on it, open in another app, copy the text and pin to screen.");
+        var p = Page("Screen capture", $"Click the tray icon (or press {Key(S.HotkeyCaptureMenu)}) for every kind of capture. Afterwards a menu offers save, save as, copy, print, draw on it, open in another app, copy the text, hide personal details and pin to screen.");
 
         p.Children.Add(Heading("Saving"));
         p.Children.Add(Card(
@@ -401,7 +489,7 @@ internal sealed class SettingsWindow : Window
                 () => S.Reduce256, v => S.Reduce256 = v),
             Toggle("Ask for the quality each time", "Before each save, a small window offers the JPEG quality (or 256 colors) for that file and shows how big it will be.",
                 () => S.AskQuality, v => S.AskQuality = v),
-            Row("Keep files under", "Bigger pictures are made to fit at full size first (lower JPEG quality, down to 40, or 256 colors for PNG, TIFF, BMP and GIF), and only made smaller when that isn't enough. Copy and Open in always use the full picture.",
+            Row("Keep files under", "Bigger pictures are made to fit at full size first (lower JPEG quality, down to 40, or 256 colors for PNG, TIFF, BMP and GIF), and only made smaller when that isn't enough. Copy and Open in always use the full picture, and scrolling and web page captures are always saved at full size.",
                 PictureLimit()),
             Toggle("Copy the file's path after saving", "Ready to paste into a chat, an email or an upload box. With \"Save and copy\" below, the picture stays on the clipboard instead.",
                 () => S.CopyPathAfterSave, v => S.CopyPathAfterSave = v),
@@ -418,14 +506,18 @@ internal sealed class SettingsWindow : Window
         p.Children.Add(Heading("Taking pictures"));
         p.Children.Add(Card(
             Toggle("Include the mouse pointer", null, () => S.CaptureCursor, v => S.CaptureCursor = v),
+            Toggle("Hide desktop icons", "The icons on the desktop, and their names, are hidden for the moment a picture is taken (and for the whole of a region or full-screen recording), then come back. The Windows setting and the icons' places are not changed.",
+                () => S.HideDesktopIcons, v => S.HideDesktopIcons = v, () => { app.Changed(); Sync(); }),
             Toggle("Play a camera sound", "A shutter click when a picture is taken.", () => S.CaptureSound, v => { S.CaptureSound = v; if (v) Shutter.Play(); }),
-            Toggle("Magnifier while selecting", "A close-up of the pixels under the pointer, with its position and color.", () => S.CaptureMagnifier, v => S.CaptureMagnifier = v),
+            Toggle("Magnifier while selecting", "A round close-up of the pixels under the pointer, with a crosshair for lining up with a pixel, and the pointer's position and color.", () => S.CaptureMagnifier, v => S.CaptureMagnifier = v),
             Combo("Delay", "Wait before capturing, to open a menu or hover over something first.",
                 new[] { (0, "No delay"), (1, "1 second"), (2, "2 seconds"), (3, "3 seconds"), (5, "5 seconds"), (10, "10 seconds") }, () => S.CaptureDelay, v => S.CaptureDelay = v),
             Toggle("Show a message after saving or copying", "A note by the clock with the file's name; click it to see the file in its folder. Problems are always shown.",
                 () => S.ShowNotifications, v => S.ShowNotifications = v),
             Toggle("Scrolling capture starts from the top", "Scrolls back to the top before capturing (always on for full web pages).", () => S.ScrollToTopFirst, v => S.ScrollToTopFirst = v),
-            SliderRow("Longest scrolling capture", "Stops when the picture gets this tall.", 5000, 60000, 1000, () => S.ScrollMaxHeight, v => S.ScrollMaxHeight = (int)v, v => $"{v:N0} px", out _)));
+            SliderRow("Longest scrolling capture", "Stops when the picture gets this tall.", 5000, 60000, 1000, () => S.ScrollMaxHeight, v => S.ScrollMaxHeight = (int)v, v => $"{v:N0} px", out _),
+            Toggle("Keep the screens of the last scrolling capture", "For troubleshooting: the pictures taken while scrolling are kept in the \"Scroll capture screens\" folder, and each new scrolling capture replaces them. Every scrolling capture is also described step by step in ScrollCapture.log. Both are in the settings folder (General › Settings and log › Open folder).",
+                () => S.ScrollKeepScreens, v => S.ScrollKeepScreens = v)));
 
         p.Children.Add(Heading("The editor"));
         p.Children.Add(Card(
@@ -658,6 +750,7 @@ internal sealed class SettingsWindow : Window
     {
         var box = new SizeLimitBox(SizeLimitBox.PicturePresetsKB, S.CaptureMaxKB, false, 10);
         box.Changed += v => { S.CaptureMaxKB = v; app.Changed(); };
+        syncers.Add(() => { if (Math.Abs(box.Value - S.CaptureMaxKB) > 1e-9) box.ShowValue(S.CaptureMaxKB); });
         return box;
     }
 
@@ -665,6 +758,7 @@ internal sealed class SettingsWindow : Window
     {
         var box = new SizeLimitBox(SizeLimitBox.VideoPresetsMB, S.VideoMaxMB, true, 0.5);
         box.Changed += v => { S.VideoMaxMB = v; app.Changed(); };
+        syncers.Add(() => { if (Math.Abs(box.Value - S.VideoMaxMB) > 1e-9) box.ShowValue(S.VideoMaxMB); });
         return box;
     }
 
@@ -729,11 +823,24 @@ internal sealed class SettingsWindow : Window
             Combo("Quality", "Higher quality makes bigger files. At 1920 × 1080 and 60 fps: about 9, 15 or 27 Mbit/s.",
                 new[] { (RecordQuality.Standard, "Standard"), (RecordQuality.High, "High"), (RecordQuality.Maximum, "Maximum") }, () => S.RecordQuality, v => S.RecordQuality = v),
             Row("Keep saved videos under", "For upload limits (Discord, email…). Bigger recordings are re-encoded to fit: lower bit rate and frame rate (down to 15 fps) first, a smaller picture only when that isn't enough.",
-                VideoLimit())));
+                VideoLimit()),
+            Toggle("Ask about the file size when saving", "Save and Save as first show a small window with Keep the file under and how big the video will be. Its \"Don't ask again\" box turns this off.",
+                () => S.VideoAskLimit, v => S.VideoAskLimit = v)));
         p.Children.Add(Card(
             Toggle("Record the computer's sound", "Everything you would hear from the speakers or headphones.", () => S.RecordSystemAudio, v => S.RecordSystemAudio = v),
-            Toggle("Record the microphone", "The default microphone in Windows sound settings.", () => S.RecordMic, v => S.RecordMic = v),
+            Toggle("Record the microphone", "The default microphone in Windows sound settings. The countdown shows a level meter when it is on.", () => S.RecordMic, v => S.RecordMic = v),
+            MicTestRow(),
             Toggle("Show the mouse pointer", null, () => S.RecordCursor, v => S.RecordCursor = v),
+            Toggle("Hide desktop icons", "The icons on the desktop, and their names, stay hidden from the countdown until the recording stops, then come back. In region and full-screen recordings. The same setting as in Capture.",
+                () => S.HideDesktopIcons, v => S.HideDesktopIcons = v, () => { app.Changed(); Sync(); }),
+            Toggle("Show mouse clicks", "A ring where you click: yellow for the left button, blue for the right. In region and full-screen recordings (a window recording shows only that window).",
+                () => S.RecordShowClicks, v => S.RecordShowClicks = v),
+            Toggle("Show keyboard shortcuts", "Shortcuts such as Ctrl + C, and keys like Enter, Tab or the arrows, appear at the bottom of the video. Plain typing is never shown, so passwords and text stay out of it. In region and full-screen recordings.",
+                () => S.RecordShowKeys, v => S.RecordShowKeys = v),
+            Toggle("Show the webcam in a corner", "A round picture of you in the bottom-right corner of the video; drag it anywhere while recording. The camera is on only while recording. In region and full-screen recordings.",
+                () => S.RecordWebcam, v => S.RecordWebcam = v),
+            Combo("Webcam size", "How much of the recorded area the webcam circle takes.",
+                new[] { (0, "Small"), (1, "Medium"), (2, "Large") }, () => S.WebcamSize, v => S.WebcamSize = v),
             Toggle("Count down 3, 2, 1 before recording", "Esc during the countdown cancels.", () => S.RecordCountdown, v => S.RecordCountdown = v),
             Toggle("Open the recording to watch, trim and save", "Off: recordings are saved to the videos folder right away.", () => S.RecordShowEditor, v => S.RecordShowEditor = v)));
 
@@ -771,6 +878,10 @@ internal sealed class SettingsWindow : Window
     FrameworkElement BuildShortcuts()
     {
         var p = Page("Keyboard shortcuts", "These work everywhere in Windows. Click a box, then press the keys you want (use Ctrl, Alt, Shift or Win with a key; F1–F24 also work on their own). Backspace clears a shortcut, Esc cancels.");
+        p.Children.Add(Warning("Avoid the Alt key in shortcuts",
+            "Pressing Alt tells the app in front to close its menus. Chrome (and often Firefox) closes an open right-click menu, and " +
+            "File Explorer can leave boxed letters showing on its menus. So a shortcut that uses Alt can't zoom in on or capture an " +
+            "open menu. Ctrl+Shift shortcuts, like the defaults, don't have this problem. Shortcuts that use Alt will be marked with a warning."));
         p.Children.Add(Heading("Zoom"));
         p.Children.Add(Card(
             HotkeyRow("Still zoom (mode 1)", "Freeze and zoom the screen. Press again to close.", nameof(S.HotkeyStill), () => S.HotkeyStill, v => S.HotkeyStill = v),
@@ -812,7 +923,7 @@ internal sealed class SettingsWindow : Window
         };
         p.Children.Add(Card(
             Toggle("Pause all shortcuts", "Handy in games or apps that need these keys. Also in the tray menu.", () => app.HotkeysPaused, v => app.SetHotkeysPaused(v), () => { }),
-            Row("Default shortcuts", "Ctrl+Alt+1 still zoom, 2 live zoom, 3 lens, 4 region, 5 full screen, 6 window, 7 scrolling, 8 record, 9 draw, 0 capture menu, = / − zoom in / out.", reset)));
+            Row("Default shortcuts", "Ctrl+Shift+1 still zoom, 2 live zoom, 3 lens, 4 region, 5 full screen, 6 window, 7 scrolling, 8 record, 9 draw, 0 capture menu, = / − zoom in / out.", reset)));
         RefreshHotkeys();
         return p;
     }
@@ -830,7 +941,9 @@ internal sealed class SettingsWindow : Window
         {
             box.SetHotkey(get());
             string? err = app.HotkeyErrors.TryGetValue(setting, out var e) ? e : null;
-            SetNote(note, app.HotkeysPaused && !Hotkey.Parse(get()).IsEmpty ? "Paused." : err);
+            var hk = Hotkey.Parse(get());
+            SetNote(note, app.HotkeysPaused && !hk.IsEmpty ? "Paused."
+                : err ?? ((hk.Modifiers & Native.MOD_ALT) != 0 ? "Uses Alt: an open menu closes when you press it." : null));
         });
         return Row(title, desc, panel, note);
     }
@@ -1110,6 +1223,7 @@ internal sealed class SettingsWindow : Window
             ("ReadyZoomAndRecord.exe --region", "Capture (also --screen, --window, --windowlist, --lastregion, --scroll, --webpage)"),
             ("ReadyZoomAndRecord.exe --record", "Record a region (also --recordwindow, --recordscreen); run again to stop"),
             ("ReadyZoomAndRecord.exe --draw  /  --menu", "Draw on screen  ·  the capture menu"),
+            ("ReadyZoomAndRecord.exe --history", "Recent captures and recordings"),
             ("ReadyZoomAndRecord.exe --settings", "Open this window"), ("ReadyZoomAndRecord.exe --tray", "Start in the tray"), ("ReadyZoomAndRecord.exe --exit", "Quit"),
         })));
         return p;

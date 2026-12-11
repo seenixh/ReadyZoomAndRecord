@@ -61,7 +61,7 @@ internal static class DialogKit
 internal static class QualityWindow
 {
     /// <summary>The quality and 256-color choice for this file; null when canceled.</summary>
-    public static (int quality, bool reduce)? Ask(Window? owner, BitmapSource bmp, ImageFormat format, AppSettings s, string path)
+    public static (int quality, bool reduce)? Ask(Window? owner, BitmapSource bmp, ImageFormat format, AppSettings s, string path, string? kind = null)
     {
         var w = DialogKit.Make("Save picture", owner);
         var root = new StackPanel { Margin = new Thickness(22, 16, 22, 18), Width = 400 };
@@ -91,7 +91,7 @@ internal static class QualityWindow
                     return (long)Output.Encode(b, format, q).Length;
                 });
                 if (ticket != asked) return;
-                long limit = Output.Limit(s);
+                long limit = Output.Limit(s, kind);
                 sizeText.Text = $"The file will be about {SizeText.Bytes(bytes)}." +
                     (limit > 0 && bytes > limit ? $" Your limit of {SizeText.Bytes(limit)} then makes it fit." : "");
             }

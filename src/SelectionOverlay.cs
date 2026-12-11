@@ -21,6 +21,7 @@ internal sealed class PickResult
     public RECT Rect;                  // screen pixels
     public IntPtr Window;              // the window (or scrollable pane) picked; zero for a dragged area
     public string? Title;
+    public POINT? Point;               // where it was clicked; null for a dragged area
     public required MonitorInfo Monitor;
 }
 
@@ -71,12 +72,20 @@ internal sealed class OverlayWindow : Window
     readonly Border label = new() { Background = Kit.BarBrush, CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 3, 8, 4), IsHitTestVisible = false, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
     readonly TextBlock labelText = new() { Foreground = Brushes.White, FontSize = 13 };
     readonly Canvas overlay = new() { IsHitTestVisible = false };
+    // The magnifier: a round close-up of the pixels under the pointer, with a crosshair of four black, white-edged bars
+    // along the pointer's row and column and a gap in the middle that leaves the pointer's pixel in view, so a selection
+    // edge can be put on an exact pixel.
+    const double LoupeSize = 264;
     readonly Border loupe;
-    readonly Canvas loupeView = new() { Width = 132, Height = 132, ClipToBounds = true };
+    readonly Canvas loupeView = new()
+    {
+        Width = LoupeSize, Height = LoupeSize, ClipToBounds = true, Background = Brushes.Black,
+        Clip = new EllipseGeometry(new Point(LoupeSize / 2, LoupeSize / 2), LoupeSize / 2, LoupeSize / 2),
+    };
     readonly Image loupeImage = new() { Stretch = Stretch.None };
     readonly MatrixTransform loupeXf = new();
-    readonly Rectangle loupeCenter = new() { Stroke = Brushes.White, StrokeThickness = 1, IsHitTestVisible = false };
-    readonly TextBlock loupeText = new() { Foreground = Brushes.White, FontSize = 12, FontFamily = new FontFamily("Consolas"), Margin = new Thickness(0, 4, 0, 0) };
+    readonly Rectangle[] loupeArms = [Arm(), Arm(), Arm(), Arm()];   // left, right, top, bottom
+    readonly TextBlock loupeText = new() { Foreground = Brushes.White, FontSize = 12, FontFamily = new FontFamily("Consolas"), TextAlignment = TextAlignment.Center };
 
     POINT? dragStart;
     bool dragging, closingQuietly, shown;
@@ -85,6 +94,15 @@ internal sealed class OverlayWindow : Window
     IntPtr hoverHwnd;
     string? hoverTitle;
     const double LoupeZoom = 10;
+    // The instructions: a box in the top-left corner that moves to the top-right corner when the pointer comes onto it
+    // (and back again the same way), so it never covers what is being picked.
+    readonly Border hintBox;
+    bool hintRight;
+    const double HintMargin = 18;
+    // A short note at the bottom of the screen ("Copied #1A2B3C").
+    readonly TextBlock toastText = new() { Foreground = Brushes.White, FontSize = 14, Margin = new Thickness(10, 4, 10, 5) };
+    readonly Border toast;
+    readonly DispatcherTimer toastTimer = new() { Interval = TimeSpan.FromSeconds(1.6) };
 
     bool RegionMode => mode is PickMode.Region or PickMode.RecordRegion or PickMode.ScrollTarget;
 
@@ -120,30 +138,39 @@ internal sealed class OverlayWindow : Window
         RenderOptions.SetBitmapScalingMode(loupeImage, BitmapScalingMode.NearestNeighbor);
         loupeImage.RenderTransform = loupeXf;
         loupeView.Children.Add(loupeImage);
-        loupeView.Children.Add(loupeCenter);
+        foreach (var arm in loupeArms) loupeView.Children.Add(arm);
+        // A white ring inside a dark one, so the edge of the circle shows on any background.
+        var circle = new Grid { Width = LoupeSize + 4, Height = LoupeSize + 4, HorizontalAlignment = HorizontalAlignment.Center };
+        circle.Children.Add(new Ellipse { Fill = Brushes.Black, Stroke = new SolidColorBrush(Color.FromArgb(0xC0, 0x00, 0x00, 0x00)), StrokeThickness = 2 });
+        loupeView.HorizontalAlignment = HorizontalAlignment.Center; loupeView.VerticalAlignment = VerticalAlignment.Center;
+        circle.Children.Add(loupeView);
+        circle.Children.Add(new Ellipse { Width = LoupeSize, Height = LoupeSize, Stroke = Brushes.White, StrokeThickness = 2 });
         var lstack = new StackPanel();
-        lstack.Children.Add(new Border { Child = loupeView, BorderBrush = Brushes.White, BorderThickness = new Thickness(1) });
-        lstack.Children.Add(loupeText);
+        lstack.Children.Add(circle);
+        lstack.Children.Add(new Border
+        {
+            Background = Kit.BarBrush, CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 3, 8, 4), Margin = new Thickness(0, 6, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Center, Child = loupeText,
+        });
         loupe = new Border
         {
-            Background = Kit.BarBrush, CornerRadius = new CornerRadius(8), Padding = new Thickness(6), Child = lstack,
+            Child = lstack,
             IsHitTestVisible = false, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
             Visibility = app.Settings.CaptureMagnifier && RegionMode ? Visibility.Visible : Visibility.Collapsed,
         };
         root.Children.Add(loupe);
 
-        string hint = mode switch
-        {
-            PickMode.Region => "Drag to select an area  ·  click a window for all of it  ·  Enter: whole screen  ·  arrows: nudge  ·  Esc: cancel",
-            PickMode.Window => "Click the window to capture  ·  Esc: cancel",
-            PickMode.ScrollTarget => "Click the part that scrolls (for a web page, click the page)  ·  or drag around it  ·  Esc: cancel",
-            PickMode.RecordRegion => "Drag the area to record  ·  click a window for its area  ·  Enter: whole screen  ·  Esc: cancel",
-            _ => "Click the window to record  ·  Esc: cancel",
-        };
-        var hintBar = Kit.Bar(new TextBlock { Text = hint, Foreground = Brushes.White, FontSize = 14, Margin = new Thickness(10, 6, 10, 6) });
-        hintBar.Margin = new Thickness(0, 18, 0, 0);
-        hintBar.IsHitTestVisible = false;
-        root.Children.Add(hintBar);
+        hintBox = Kit.Bar(BuildHint(mode), HorizontalAlignment.Left, VerticalAlignment.Top);
+        hintBox.Padding = new Thickness(14, 11, 16, 12);
+        hintBox.Margin = new Thickness(HintMargin);
+        hintBox.IsHitTestVisible = false;
+        root.Children.Insert(root.Children.IndexOf(loupe), hintBox);   // under the magnifier
+        toast = Kit.Bar(toastText, HorizontalAlignment.Center, VerticalAlignment.Bottom);
+        toast.Margin = new Thickness(0, 0, 0, 56);
+        toast.IsHitTestVisible = false;
+        toast.Visibility = Visibility.Collapsed;
+        root.Children.Add(toast);
+        toastTimer.Tick += (_, _) => { toastTimer.Stop(); toast.Visibility = Visibility.Collapsed; };
         Content = root;
 
         SourceInitialized += (_, _) =>
@@ -162,9 +189,10 @@ internal sealed class OverlayWindow : Window
         };
         ContentRendered += (_, _) => Dispatcher.BeginInvoke(() =>
         {
-            SetDwmInt(Hwnd, DWMWA_CLOAK, 0);
             shown = true;
-            UpdateView();
+            UpdateView();          // first, so the instructions are already out of the pointer's way when the overlay shows
+            UpdateLayout();
+            SetDwmInt(Hwnd, DWMWA_CLOAK, 0);
         }, DispatcherPriority.Background);
 
         MouseMove += (_, _) => UpdateView();
@@ -219,6 +247,7 @@ internal sealed class OverlayWindow : Window
         double W = root.ActualWidth, H = root.ActualHeight;
         RECT? hole = null;
         string text = "";
+        if (here) MoveHintAside(p);
 
         if (dragStart is POINT s && RegionMode)
         {
@@ -254,8 +283,12 @@ internal sealed class OverlayWindow : Window
             frame.StrokeDashArray = dragging ? null : new DoubleCollection { 5, 3 };
             label.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             labelText.Text = text;
-            double ly = rr.Y - 30 < 4 ? rr.Y + 6 : rr.Y - 30;
-            label.Margin = new Thickness(Math.Max(4, rr.X), ly, 0, 0);
+            double lx = Math.Max(4, rr.X), ly = rr.Y - 30 < 4 ? rr.Y + 6 : rr.Y - 30;
+            // Not under the instructions: beside them instead, on the same line.
+            label.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            if (HintRect() is Rect hb && hb.IntersectsWith(new Rect(lx, ly, label.DesiredSize.Width, label.DesiredSize.Height)))
+                lx = hintRight ? Math.Max(4, hb.Left - 6 - label.DesiredSize.Width) : hb.Right + 6;
+            label.Margin = new Thickness(lx, ly, 0, 0);
         }
         else { frame.Visibility = Visibility.Collapsed; label.Visibility = Visibility.Collapsed; }
         dim.Data = g;
@@ -276,23 +309,125 @@ internal sealed class OverlayWindow : Window
         }
     }
 
+    /// <summary>Where the instructions are, in DIPs; null before they are laid out.</summary>
+    Rect? HintRect(bool? right = null)
+    {
+        double w = hintBox.ActualWidth, h = hintBox.ActualHeight, W = root.ActualWidth;
+        if (w <= 0 || W <= 0) return null;
+        return new Rect((right ?? hintRight) ? W - HintMargin - w : HintMargin, HintMargin, w, h);
+    }
+
+    /// <summary>When the pointer comes onto the instructions, they move to the other top corner.</summary>
+    void MoveHintAside(POINT p)
+    {
+        var pt = new Point(Dx(p.X), Dy(p.Y));
+        bool On(bool right) => HintRect(right) is Rect r && Rect.Inflate(r, 12, 12).Contains(pt);
+        if (On(hintRight) && !On(!hintRight))
+        {
+            hintRight = !hintRight;
+            hintBox.HorizontalAlignment = hintRight ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+        }
+    }
+
+    /// <summary>The instructions for this kind of pick: a key or mouse action on the left, what it does on the right.</summary>
+    static Grid BuildHint(PickMode mode)
+    {
+        string[] Keys(params string[] k) => k;
+        (string[] Keys, string What)[] rows = mode switch
+        {
+            PickMode.Region =>
+            [
+                (Keys("Drag"), "Select an area"),
+                (Keys("Click"), "Capture the outlined window"),
+                (Keys("Enter"), "Capture the full screen"),
+                (Keys("Arrow keys"), "Move 1 pixel"),
+                (Keys("Shift", "Arrow keys"), "Move 10 pixels"),
+                (Keys("C"), "Copy the color under the pointer"),
+                (Keys("Esc"), "Cancel"),
+            ],
+            PickMode.RecordRegion =>
+            [
+                (Keys("Drag"), "Select the area to record"),
+                (Keys("Click"), "Record the outlined window's area"),
+                (Keys("Enter"), "Record the full screen"),
+                (Keys("Arrow keys"), "Move 1 pixel"),
+                (Keys("Shift", "Arrow keys"), "Move 10 pixels"),
+                (Keys("Esc"), "Cancel"),
+            ],
+            PickMode.ScrollTarget =>
+            [
+                (Keys("Click"), "Pick the part that scrolls (on a web page, the page)"),
+                (Keys("Drag"), "Or select around it"),
+                (Keys("Arrow keys"), "Move 1 pixel"),
+                (Keys("Shift", "Arrow keys"), "Move 10 pixels"),
+                (Keys("Esc"), "Cancel"),
+            ],
+            PickMode.Window => [(Keys("Click"), "Capture the window"), (Keys("Esc"), "Cancel")],
+            _ => [(Keys("Click"), "Record the window"), (Keys("Esc"), "Cancel")],
+        };
+        var g = new Grid();
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        for (int i = 0; i < rows.Length; i++)
+        {
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            double top = i == 0 ? 0 : 7;
+            var keys = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, top, 14, 0), VerticalAlignment = VerticalAlignment.Center };
+            for (int k = 0; k < rows[i].Keys.Length; k++)
+            {
+                if (k > 0) keys.Children.Add(new TextBlock { Text = "+", Foreground = Kit.DimText, FontSize = 12, Margin = new Thickness(5, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center });
+                keys.Children.Add(Keycap(rows[i].Keys[k]));
+            }
+            var what = new TextBlock { Text = rows[i].What, Foreground = Brushes.White, FontSize = 14, Margin = new Thickness(0, top, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetRow(keys, i);
+            Grid.SetRow(what, i); Grid.SetColumn(what, 1);
+            g.Children.Add(keys); g.Children.Add(what);
+        }
+        return g;
+    }
+
+    static readonly Brush KeycapBrush = new SolidColorBrush(Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF));
+
+    // A key (or mouse action) drawn like a keyboard key: a thicker lower edge.
+    static Border Keycap(string text) => new()
+    {
+        Background = KeycapBrush, BorderBrush = Kit.EdgeBrush, BorderThickness = new Thickness(1, 1, 1, 2), CornerRadius = new CornerRadius(5),
+        Padding = new Thickness(8, 1, 8, 2), MinWidth = 30, VerticalAlignment = VerticalAlignment.Center,
+        Child = new TextBlock { Text = text, Foreground = Brushes.White, FontSize = 12, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center },
+    };
+
     void UpdateLoupe(POINT p)
     {
         int px = p.X - Monitor.Bounds.Left, py = p.Y - Monitor.Bounds.Top;
         double s = LoupeZoom / K;            // DIPs per source pixel inside the loupe
-        double size = loupeView.Width;
+        double size = LoupeSize, c = size / 2;
         // The loupe image is the monitor picture at 1 DIP per pixel, scaled up and moved so this pixel sits in the middle.
         loupeImage.Width = shot.PixelWidth; loupeImage.Height = shot.PixelHeight;
-        loupeXf.Matrix = new Matrix(s, 0, 0, s, size / 2 - (px + 0.5) * s, size / 2 - (py + 0.5) * s);
-        loupeCenter.Width = loupeCenter.Height = s + 2;
-        Canvas.SetLeft(loupeCenter, size / 2 - s / 2 - 1);
-        Canvas.SetTop(loupeCenter, size / 2 - s / 2 - 1);
+        loupeXf.Matrix = new Matrix(s, 0, 0, s, c - (px + 0.5) * s, c - (py + 0.5) * s);
+        // The crosshair: four bars, each exactly as wide as one magnified pixel and lying on the pointer's row or column.
+        // They stop a pixel and a half from the middle, so the pointer's pixel and its neighbors show between them, and a
+        // little short of the edge of the circle.
+        double half = s / 2, gap = 1.5 * s, end = 10;
+        foreach (var arm in loupeArms) arm.StrokeThickness = 1 / K;   // a white edge one screen pixel wide
+        Place(loupeArms[0], end, c - half, c - gap - end, s);
+        Place(loupeArms[1], c + gap, c - half, c - gap - end, s);
+        Place(loupeArms[2], c - half, end, s, c - gap - end);
+        Place(loupeArms[3], c - half, c + gap, s, c - gap - end);
         uint rgb = PixelAt(px, py);
-        loupeText.Text = $"{p.X}, {p.Y}\n#{rgb:X6}";
-        double x = Dx(p.X) + 24, y = Dy(p.Y) + 24, lw = 146, lh = 186;
+        loupeText.Text = $"{p.X}, {p.Y}  ·  #{rgb:X6}";
+        double lw = loupe.ActualWidth > 0 ? loupe.ActualWidth : LoupeSize + 4, lh = loupe.ActualHeight > 0 ? loupe.ActualHeight : LoupeSize + 36;
+        double x = Dx(p.X) + 24, y = Dy(p.Y) + 24;
         if (x + lw > root.ActualWidth) x = Dx(p.X) - 24 - lw;
         if (y + lh > root.ActualHeight) y = Dy(p.Y) - 24 - lh;
         loupe.Margin = new Thickness(x, y, 0, 0);
+    }
+
+    static Rectangle Arm() => new() { Fill = Brushes.Black, Stroke = Brushes.White, IsHitTestVisible = false };
+
+    static void Place(FrameworkElement e, double x, double y, double w, double h)
+    {
+        Canvas.SetLeft(e, x); Canvas.SetTop(e, y);
+        e.Width = Math.Max(0, w); e.Height = Math.Max(0, h);
     }
 
     uint PixelAt(int x, int y)
@@ -323,17 +458,36 @@ internal sealed class OverlayWindow : Window
         dragging = false;
         if (wasDrag) { Done(sel, mode == PickMode.ScrollTarget ? TopWindowAt(new POINT(sel.Left + sel.Width / 2, sel.Top + sel.Height / 2)) : IntPtr.Zero, null); return; }
         // A click: take what is highlighted.
-        FindHover(CursorPos());
-        if (hover is RECT hr) Done(mode == PickMode.RecordRegion ? Clamp(hr) : hr, hoverHwnd, hoverTitle);
+        var at = CursorPos();
+        FindHover(at);
+        if (hover is RECT hr) Done(mode == PickMode.RecordRegion ? Clamp(hr) : hr, hoverHwnd, hoverTitle, at);
     }
 
     IntPtr TopWindowAt(POINT p) =>
         windows.FirstOrDefault(x => p.X >= x.Bounds.Left && p.X < x.Bounds.Right && p.Y >= x.Bounds.Top && p.Y < x.Bounds.Bottom)?.Hwnd ?? IntPtr.Zero;
 
-    void Done(RECT r, IntPtr hwnd, string? title)
+    /// <summary>C: the color of the pixel under the pointer goes on the clipboard as #RRGGBB.</summary>
+    void CopyColor(POINT p)
+    {
+        int x = p.X - Monitor.Bounds.Left, y = p.Y - Monitor.Bounds.Top;
+        if (x < 0 || y < 0 || x >= shot.PixelWidth || y >= shot.PixelHeight) return;
+        string hex = $"#{PixelAt(x, y):X6}";
+        bool ok = false;
+        for (int i = 0; i < 5 && !ok; i++)
+        {
+            try { Clipboard.SetText(hex); ok = true; }
+            catch (System.Runtime.InteropServices.COMException) { System.Threading.Thread.Sleep(40); }    // the clipboard is busy for a moment
+        }
+        toastText.Text = ok ? $"Copied {hex}" : "The clipboard is busy; press C again";
+        toast.Visibility = Visibility.Visible;
+        toastTimer.Stop();
+        toastTimer.Start();
+    }
+
+    void Done(RECT r, IntPtr hwnd, string? title, POINT? at = null)
     {
         if (mode is PickMode.RecordRegion && (r.Width < 16 || r.Height < 16)) return;
-        finish(new PickResult { Rect = r, Window = hwnd, Title = title, Monitor = Monitor });
+        finish(new PickResult { Rect = r, Window = hwnd, Title = title, Point = at, Monitor = Monitor });
     }
 
     void OnKey(object sender, KeyEventArgs e)
@@ -348,6 +502,10 @@ internal sealed class OverlayWindow : Window
                 e.Handled = true;
                 if (RegionMode) Done(dragging ? sel : Monitor.Bounds, IntPtr.Zero, null);
                 else { FindHover(p); if (hover is RECT hr) Done(hr, hoverHwnd, hoverTitle); }
+                return;
+            case Key.C when mode == PickMode.Region && Keyboard.Modifiers == ModifierKeys.None:
+                e.Handled = true;
+                CopyColor(p);
                 return;
             case Key.Left: SetCursorPos(p.X - step, p.Y); break;
             case Key.Right: SetCursorPos(p.X + step, p.Y); break;

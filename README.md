@@ -1,10 +1,13 @@
 # Ready Zoom and Record
 
-<img src="docs/screenshots/capture-menu.png" align="right" width="330" alt="The capture menu that opens from the tray icon">
+<img src="docs/screenshots/capture-menu.png" align="right" width="330" alt="The menu that opens from the tray icon: capture, recording, draw and zoom buttons, with on/off boxes for the mouse pointer, desktop icons, computer sound, microphone and mouse clicks">
 
 Screen zoom, screen capture, screen recording and drawing on screen for Windows 10 and 11, a companion to Ready
 Launcher. It runs in the notification area (the tray). **Left-click the tray icon** for the menu with everything
-(right); right-click it for a short menu.
+(right); right-click it for a short menu. Under the capture buttons are on/off boxes for the mouse pointer and
+[desktop icons](#screen-capture) in pictures, and under the recording buttons for the computer's sound, the microphone,
+the mouse pointer and [mouse clicks](#screen-recording) in recordings: the same settings as in Settings, at hand. The
+recording ones wait while a recording runs.
 
 <img src="app-icon-256.png" width="96" alt="Ready Zoom and Record icon">
 
@@ -33,18 +36,23 @@ WebM export uses [ffmpeg](https://ffmpeg.org/), which isn't included: `winget in
 ## Default keyboard shortcuts
 All of them can be changed or cleared in **Settings › Shortcuts**.
 
+**Avoid the Alt key in your own shortcuts.** Pressing Alt tells the app in front to close its menus: Chrome (and often
+Firefox) closes an open right-click menu, and File Explorer can leave boxed letters showing on its menus. So a shortcut
+that uses Alt can't zoom in on or capture an open menu. Ctrl+Shift shortcuts, like the defaults, don't have this
+problem. Settings › Shortcuts says so at the top and marks every shortcut that uses Alt.
+
 | Shortcut | Does |
 |---|---|
-| Ctrl+Alt+1 | Still zoom (mode 1) |
-| Ctrl+Alt+2 / Ctrl+Alt+3 | Live zoom, full screen (mode 2) / live lens |
-| Ctrl+Alt+= / Ctrl+Alt+− | Zoom in / out in whichever zoom is open |
-| Ctrl+Alt+4 | Capture a region (or click a window) |
-| Ctrl+Alt+5 | Capture the screen the mouse is on |
-| Ctrl+Alt+6 | Capture a window (click it) |
-| Ctrl+Alt+7 | Scrolling capture |
-| Ctrl+Alt+8 | Record a region (press again to stop) |
-| Ctrl+Alt+9 | Draw on screen |
-| Ctrl+Alt+0 | The capture menu (same as clicking the tray icon) |
+| Ctrl+Shift+1 | Still zoom (mode 1) |
+| Ctrl+Shift+2 / Ctrl+Shift+3 | Live zoom, full screen (mode 2) / live lens |
+| Ctrl+Shift+= / Ctrl+Shift+− | Zoom in / out in whichever zoom is open |
+| Ctrl+Shift+4 | Capture a region (or click a window) |
+| Ctrl+Shift+5 | Capture the screen the mouse is on |
+| Ctrl+Shift+6 | Capture a window (click it) |
+| Ctrl+Shift+7 | Scrolling capture |
+| Ctrl+Shift+8 | Record a region (press again to stop) |
+| Ctrl+Shift+9 | Draw on screen |
+| Ctrl+Shift+0 | The capture menu (same as clicking the tray icon) |
 
 Window from list, last region, full web page, record window and record screen have no shortcut until you give them one.
 
@@ -58,25 +66,41 @@ Ctrl+S saves it, C copies the color under the mouse, F1 lists every key, and 9 j
 *Pixel level (16×), with the grid and the position and color of the pixel under the mouse (I shows or hides it).*
 
 **Live zoom** magnifies the live screen (1.5×–3×) while everything keeps working, full screen or as a lens that follows
-the mouse. Ctrl+Alt+wheel zooms and Esc stops. The picture no longer shakes while zooming: the magnifier only accepts
+the mouse. Ctrl+Shift+wheel zooms and Esc stops. The picture no longer shakes while zooming: the magnifier only accepts
 whole-pixel areas, so it is shifted by the leftover fraction of a pixel each frame.
 
 ![The live zoom lens magnifying the top of a chart three times while the rest of the screen stays normal](docs/screenshots/live-lens.png)
 *The live lens at 3×: it follows the mouse, and everything under it keeps working.*
 
 ## Screen capture
-Region (with a pixel loupe; arrow keys nudge the pointer by 1 px), full screen, window (click it), window from a list
+Region (with a round pixel loupe whose crosshair lines up with single pixels; arrow keys nudge the pointer by 1 px,
+or 10 px with Shift, and C copies the color under the pointer as #RRGGBB),
+full screen, window (click it), window from a list
 (captures a window's own pixels even when it is covered; minimized windows are restored first), last region,
 **scrolling capture** (scrolls a window and stitches it into one tall picture; toolbars, sticky headers and the
 scrollbar are kept once rather than repeated), and **full web page** (the same, starting from the top of the page).
+For a scrolling capture, click the part that scrolls: the wheel turns where you click, so in a page with a side menu or
+a second panel it scrolls the part you picked, and side columns that stay put are left out of the picture. Pages that
+load more as you reach the bottom get time to load. It stops at the end, at the height limit (Settings › Capture), when
+you press Esc or right-click, or if another window comes up over the part being scrolled. Each scrolling capture is
+described step by step in `ScrollCapture.log` in the settings folder; turn on Settings › Capture › Keep the screens of
+the last scrolling capture to also keep the pictures it took, for troubleshooting.
 An optional 3, 5 or 10 second delay is in the menu. The window shortcut can also take the window in front right away,
 and window pictures can be taken as they look on screen or as just the window, leaving out anything in front of it
 (Settings › Capture › Window captures). A camera sound on each capture is optional.
 
-![Selecting a region: the screen is dimmed except the selected card, with its size above it and a pixel loupe beside the pointer](docs/screenshots/region-select.png)
-*Selecting a region: its size is shown above it, and the loupe shows the pixels, position and color under the pointer.*
+**Hide desktop icons** (Settings › Capture, off to start with) keeps the icons on the desktop, and their names, out of
+pictures: they disappear for the moment the screen is read (about a tenth of a second) and come straight back. Only the
+window holding the icons is hidden; the Windows setting "Show desktop icons" and the icons' places are not changed.
+File names inside File Explorer or other windows can't be told apart from other text, so capture just the window or
+region you need, or use Hide details or Pixelate afterward.
 
-<img src="docs/screenshots/capture-result.png" align="right" width="430" alt="The save menu after a capture: Save, Save as, Copy, Print, Draw on it, Open in, Copy text and Pin to screen">
+![Selecting a region: the screen is dimmed except the selected card, with its size above it, a round pixel loupe beside the pointer, and the keys listed in the top-left corner](docs/screenshots/region-select.png)
+*Selecting a region: its size is shown above it, and the round loupe shows the pixels under the pointer, with a crosshair
+whose four bars point to the pointer's pixel, and its position and color. The keys are listed in a corner; the list moves
+to the other top corner when the pointer comes onto it.*
+
+<img src="docs/screenshots/capture-result.png" align="right" width="430" alt="The save menu after a capture: Save, Save as, Copy, Print, Draw on it, Open in, Copy text, Hide details and Pin to screen, and Keep the file under">
 
 After a capture, the **save menu** (right) offers:
 * **Save**: straight to your folder (or a folder in it for each day, month or year), using your file type (PNG, JPEG,
@@ -89,6 +113,10 @@ After a capture, the **save menu** (right) offers:
   closes; save from there), then picture apps found on this PC (Paint, Paint.NET, Photoshop, GIMP and whatever Windows
   offers in "Open with" for PNG files) plus any you add. Choose which show in Settings › Capture.
 * **Copy text**: reads the text in the picture with Windows' own offline text recognition.
+* **Hide details** (H): finds the email addresses and phone numbers (and other long numbers, such as card numbers) in
+  the picture with the same text recognition, on this computer, and pixelates them in the drawing window. Each is a
+  pixelated area you can move, resize or delete, and one Ctrl+Z takes them all back. Text recognition can miss things,
+  so look over the rest; Pixelate (X) covers anything else.
 * **Pin to screen**: keeps the picture on top; drag to move, wheel to resize, Ctrl+wheel to see through.
 
 Settings › Capture › "After a capture" can skip the menu and save and/or copy right away, or open the picture in
@@ -100,7 +128,8 @@ shown as you choose, and turn off the "Saved" messages.
 uploads. Saving keeps the full picture whenever it can: JPEG quality comes down (no lower than 40), and PNG, TIFF, BMP and
 GIF switch to the picture's exact colors or a 256-color palette. Only if that still isn't small enough is the picture
 made smaller, as large as fits. The save menu shows what it will do before you save, for example *PNG, 256 colors, 115 KB*
-or *1289 × 725, 256 colors, 60 KB*. Copy and Open in always use the full picture.
+or *1289 × 725, 256 colors, 60 KB*. Copy and Open in always use the full picture. Scrolling and web page captures are
+always saved at full size, since a tall page made to fit would be too small to read.
 
 <br clear="right">
 
@@ -124,27 +153,48 @@ print window and uses them as they are.
 
 ## Screen recording
 Record a region, a window or the whole screen to MP4 at full resolution, at 60 or 30 fps. Optionally record the
-computer's sound, the microphone, or both (mixed). It counts down 3-2-1, then shows a small bar with the time, pause,
-stop and discard; the bar and the dashed frame around the area never appear in the video.
+computer's sound, the microphone, or both (mixed). It counts down 3-2-1 (Stop or the shortcut during the countdown
+calls it off), then shows a small bar with the time, pause, stop, discard and draw; the bar and the dashed frame around
+the area never appear in the video. With the microphone on, the countdown shows a level meter, so you can see it hears
+you; Settings › Recording › Test the microphone shows the same meter any time (nothing is recorded).
 
-![Recording a region: a dashed frame around the area and a small bar above it with the time, pause, stop, discard, sound and size](docs/screenshots/recording.png)
+Also in Settings › Recording, all off to start with, and shown in region and full-screen recordings (a window recording
+captures only that window):
+* **Show mouse clicks**: a ring where you click, yellow for the left button and blue for the right.
+* **Show keyboard shortcuts**: shortcuts such as Ctrl + C, and keys like Enter, Tab or the arrows, appear at the bottom
+  of the video. Plain typing is never shown, so passwords and text stay out of it. The keys are read with Windows' Raw
+  Input only while recording, never changed or blocked, and nothing is kept.
+* **Hide desktop icons**: the same setting as in Capture; the icons stay hidden from the countdown until the recording
+  stops. If Ready Zoom and Record ever ended while they were hidden, they come back the next time it starts (or when you
+  sign out, or Explorer restarts).
+* **Show the webcam in a corner**: a round picture of you in the bottom-right corner (small, medium or large); drag it
+  anywhere while recording. The camera comes on just before the countdown and goes off when the recording stops.
+
+**Draw** on the recording bar (or the draw shortcut) opens [Draw on screen](#draw-on-screen) over the recording: what you
+draw is in the video, while its toolbar moves to the bottom-left corner and is left out, like the recording bar.
+
+![Recording a region: a dashed frame around the area and a small bar above it with the time, pause, stop, discard, draw, sound and size](docs/screenshots/recording.png)
 *Recording a region. The bar and the dashed frame are only on screen, not in the video.*
 
 When you stop, a window plays the recording; drag the ends of the bar (or press I and O) to **trim** it, then Save,
-Save as, Copy file or Discard.
+Save as, Copy file or Discard. To **cut a part out of the middle**, put the playhead where it starts and press X (or the
+scissors): the part turns red, its ends can be dragged, and right-clicking it puts it back. Playing skips what is cut,
+and Save, Copy file, GIF and WebM join the parts that are left.
 
 **Keep the file under** (in that window and Settings › Recording) is for upload limits: Save, Save as and Copy file
 re-encode a recording, or the part you keep, that would be bigger. The bit rate comes down first, then the frame rate
 (no lower than 15 fps), and the resolution only when the budget is too thin for it. The window says beforehand what it
 will do, e.g. *It is about 21.7 MB. Saving re-encodes it to fit: 2560 × 1440, 15 fps.* This uses Windows' own (hardware)
-encoder, so it is quick and needs nothing installed.
+encoder, so it is quick and needs nothing installed. Save and Save as first show a small window with the same choice
+and how big the video will be, so the limit can be changed before saving; tick **Don't ask again** there to skip it
+(Settings › Recording › Ask about the file size when saving turns it back on).
 
-![The recording window: the video, a trim bar with both ends dragged in, "keeping 0:02.0 – 0:09.2", and the Save buttons](docs/screenshots/recording-editor.png)
+![The recording window: the video, a trim bar with both ends dragged in and a part cut out in red, "keeping 0:05.3 in 2 parts", and the toolbar with save, copy, GIF, WebM, trim and cut](docs/screenshots/recording-editor.png)
 
 **GIF / WebM ▾** in that window saves the kept part in other formats:
 
 <p>
-  <img src="docs/screenshots/export-gif.png" width="49%" align="top" alt="Save as GIF: frame rate, width, colors, playback speed, dithering and loop">
+  <img src="docs/screenshots/export-gif.png" width="49%" align="top" alt="Save as GIF: frame rate, width, colors, playback speed, dithering, loop and file size limit">
   <img src="docs/screenshots/export-webm.png" width="49%" align="top" alt="Save as WebM: resolution, quality, file size limit, frame rate, speed, sound, codec and encoding speed">
 </p>
 
@@ -232,7 +282,8 @@ blackboard.
 ### The capture editor
 **Draw on it** and **Open in › Ready Zoom and Record editor** open the picture in an editor laid out like most picture
 editors: a menu bar (**File**, **Edit**, **Tools**, **Picture**, **View**, with every command and its shortcut), a
-toolbar under it (save, save as, copy, print, open in another app, undo, redo, delete, erase all, settings, and the zoom),
+toolbar under it (save, save as, copy, print, open in another app, undo, redo, delete, erase all, hide personal
+details (Ctrl+H, as in the save menu), settings, and the zoom),
 a row for the colors, the thickness and the options of the tool or the selected drawing, and the drawing and picture
 tools in a strip down the left side (it wraps into a second column when the window is short). View has zoom in and out
 (Ctrl+plus / Ctrl+minus, or Ctrl+wheel), fit in the window (Ctrl+0), actual size (Ctrl+1) and a list of zoom levels;
@@ -276,6 +327,12 @@ Changes apply right away.
 
 ![Settings, open at the Still zoom page: maximum zoom up to 16× pixels, starting zoom, zoom step and display options](docs/screenshots/settings.png)
 
+**Recent** (beside Exit in the tray menu) lists the pictures and videos you saved, newest first, with a thumbnail of
+each: open, edit a picture (it is saved as a new file), copy, show in its folder, or take it off the list. Only saved
+files are listed, the last 100, and ones that were moved or deleted drop off. The first time, it starts with the newest
+files already in your captures and videos folders.
+
+Settings follows changes made elsewhere while it is open (in the editor, the recording window or the tray menu).
 Closing or minimizing Settings keeps Ready Zoom and Record in the tray. **Start with Windows** adds a normal per-user Run entry
 (`ReadyZoomAndRecord.exe --tray`); no admin rights, services or scheduled tasks.
 
@@ -286,7 +343,7 @@ A second copy passes the command to the running one (for shortcuts, a Stream Dec
 ReadyZoomAndRecord.exe --still | --live | --lens | --in | --out | --stop
 ReadyZoomAndRecord.exe --menu | --region | --screen | --window | --windowlist | --lastregion | --scroll | --webpage
 ReadyZoomAndRecord.exe --record | --recordwindow | --recordscreen   (run again to stop)
-ReadyZoomAndRecord.exe --draw | --settings | --tray | --exit
+ReadyZoomAndRecord.exe --draw | --history | --settings | --tray | --exit
 ```
 
 ## Updates
@@ -301,7 +358,10 @@ choose to. A version you skipped is never installed. A check is one request to G
 The same page links to this repository, its releases and issues.
 
 ## Files
-* Settings: `%APPDATA%\Ready Zoom and Record\settings.json`, errors in `ReadyZoomAndRecord.log` beside it.
+* Settings: `%APPDATA%\Ready Zoom and Record\settings.json`, the Recent list in `history.json` (file paths only), errors
+  in `ReadyZoomAndRecord.log` beside it, and a
+  step-by-step account of the latest scrolling captures in `ScrollCapture.log` (with the pictures of the last one in
+  `Scroll capture screens` when that setting is on).
 * Captures: `Pictures\Ready Zoom and Record`; recordings: `Videos\Ready Zoom and Record` (both changeable). Recordings are written to
   `%TEMP%\Ready Zoom and Record` until you save them, and removed from there once saved or discarded (one still open in
   another app goes the next time Ready Zoom and Record starts; one never saved, after three days).
@@ -318,8 +378,12 @@ The same page links to this repository, its releases and issues.
   `--test-webm in.mp4 out.webm height kbps sizeMB audio(0/1) vp9|vp8 gpu(0/1) speed start end`,
   `--test-update pretendVersion out scratch.exe [apiUrl]` (downloads the latest release and swaps it in for a scratch copy),
   `--test-fitimage in.png out.(png|jpg|bmp|tif|gif) limitKB [jpegQuality]`, `--test-fitmp4 in.mp4 out.mp4 limitMB start end [fps]`,
-  `--test-fitgif in.mp4 out.gif limitMB fps width start end`.
+  `--test-fitgif in.mp4 out.gif limitMB fps width start end`, `--test-private picture.png out` (what Hide details
+  would cover), `--test-join in.mp4 out.mp4 a1 b1 [a2 b2 …]` (keeps those parts, joined), `--test-mic seconds out`
+  (the microphone's level), `--test-icons out [crops]` (hides the desktop icons for a moment and reports what
+  changed on screen).
   Each writes its result to a `.txt` next to the output. `READYZOOM_FRAME_DUMP=file.png` makes the CPU live renderer
   save one frame. In Debug builds, `READYZOOM_TEST_VERSION=1.1.9`, `READYZOOM_TEST_API=<url of a release's JSON>` and
   `READYZOOM_TEST_QUICK=1` let the running app find and install an update from a local server within seconds (on a
-  scratch copy of the build folder, since the update replaces its exe).
+  scratch copy of the build folder, since the update replaces its exe), and `READYZOOM_SCREENSHOTS=1` lets the recording
+  bar, the frame and the countdown show up in screenshots, for pictures like the ones here.

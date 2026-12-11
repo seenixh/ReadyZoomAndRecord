@@ -24,6 +24,10 @@ internal static class TestHarness
                 "--test-record" => Record(args),
                 "--test-trim" => Trim(args),
                 "--test-ocr" => Ocr(args),
+                "--test-private" => Private(args),
+                "--test-join" => Join(args),
+                "--test-mic" => Mic(args),
+                "--test-icons" => DesktopIconsTest(args),
                 "--test-scroll" => Scroll(args),
                 "--test-winsnap" => WinSnap(args),
                 "--test-gif" => Gif(args),
@@ -174,7 +178,97 @@ internal static class TestHarness
         return text == null ? 1 : 0;
     }
 
-    // --test-scroll out.png : opens its own long, scrollable window with a fixed header and captures it.
+    // --test-mic seconds out : the microphone's loudest level each 100 ms (as the level meter reads it)
+    static int Mic(string[] args)
+    {
+        int secs = int.Parse(args[1]);
+        using var cap = new AudioCapture(false);
+        var levels = new System.Collections.Generic.List<string>();
+        float max = 0;
+        for (int i = 0; i < secs * 10; i++)
+        {
+            Thread.Sleep(100);
+            float p = cap.TakePeak();
+            max = Math.Max(max, p);
+            levels.Add(p <= 0 ? "-inf" : (20 * Math.Log10(p)).ToString("0"));
+        }
+        Write(args[2], (cap.Error ?? "ok") + $" max {(max <= 0 ? "-inf" : (20 * Math.Log10(max)).ToString("0.0"))} dB: " + string.Join(" ", levels));
+        return cap.Error == null ? 0 : 1;
+    }
+
+    // --test-join in.mp4 out.mp4 a1 b1 [a2 b2 ...] : keeps [a1,b1], [a2,b2], … (seconds) joined into out.mp4
+    static int Join(string[] args)
+    {
+        var parts = new System.Collections.Generic.List<(TimeSpan, TimeSpan)>();
+        for (int i = 3; i + 1 < args.Length; i += 2)
+            parts.Add((TimeSpan.FromSeconds(double.Parse(args[i], System.Globalization.CultureInfo.InvariantCulture)),
+                       TimeSpan.FromSeconds(double.Parse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture))));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        System.Threading.Tasks.Task.Run(() => VideoJoin.RunAsync(Path.GetFullPath(args[1]), Path.GetFullPath(args[2]), parts, null)).GetAwaiter().GetResult();
+        using var r = new MfReader(args[2]);
+        Write(args[2], $"ok {r.Duration.TotalSeconds:0.000} s, {new FileInfo(args[2]).Length} bytes, {sw.ElapsedMilliseconds} ms");
+        return 0;
+    }
+
+    // --test-icons out : reads the screen with the desktop icons shown, hidden (as a capture does) and shown again, and
+    // reports the pixels that changed. Hides the icons for a moment. With "crops" it also saves the changed area as
+    // out-shown.png and out-hidden.png.
+    static int DesktopIconsTest(string[] args)
+    {
+        var vr = ScreenGrab.VirtualScreen;
+        bool before = DesktopIcons.Showing;
+        var a = Capture.Screen(vr);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        Capture b; long hideMs; bool during;
+        using (DesktopIcons.Hide(true)) { hideMs = sw.ElapsedMilliseconds; b = Capture.Screen(vr); during = DesktopIcons.Showing; }
+        Thread.Sleep(500);
+        bool after = DesktopIcons.Showing;
+        var c = Capture.Screen(vr);
+        var (n, box) = Changed(a, b);
+        var (n2, _) = Changed(a, c);
+        if (args.Length > 2 && args[2] == "crops" && n > 0)
+        {
+            Save(a.Bitmap, box, args[1] + "-shown.png");
+            Save(b.Bitmap, box, args[1] + "-hidden.png");
+        }
+        Write(args[1], $"showing before {before}, while hidden {during}, after {after}; hiding took {hideMs} ms\n" +
+                       $"shown vs hidden: {n} px changed in {box.Left},{box.Top} {box.Width}x{box.Height}\nshown vs shown again: {n2} px changed");
+        return before == after && !during ? 0 : 1;
+
+        static (int, RECT) Changed(Capture x, Capture y)
+        {
+            int n = 0, l = int.MaxValue, t = int.MaxValue, r = -1, btm = -1;
+            for (int yy = 0; yy < x.Height; yy++)
+                for (int xx = 0; xx < x.Width; xx++)
+                    if (x.PixelAt(xx, yy) != y.PixelAt(xx, yy)) { n++; l = Math.Min(l, xx); t = Math.Min(t, yy); r = Math.Max(r, xx); btm = Math.Max(btm, yy); }
+            return n == 0 ? (0, new RECT(0, 0, 0, 0)) : (n, new RECT(l, t, r + 1, btm + 1));
+        }
+        static void Save(System.Windows.Media.Imaging.BitmapSource src, RECT r, string path)
+        {
+            var crop = new System.Windows.Media.Imaging.CroppedBitmap(src, new System.Windows.Int32Rect(r.Left, r.Top, r.Width, r.Height));
+            var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
+            enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(crop));
+            using var f = File.Create(path);
+            enc.Save(f);
+        }
+    }
+
+    // --test-private picture.png out : the areas "Hide personal details" would pixelate, one per line
+    static int Private(string[] args)
+    {
+        var bmp = new System.Windows.Media.Imaging.BitmapImage();
+        bmp.BeginInit();
+        bmp.UriSource = new Uri(args[1]);
+        bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+        bmp.EndInit();
+        bmp.Freeze();
+        var found = System.Threading.Tasks.Task.Run(() => PersonalDetails.FindAsync(bmp)).GetAwaiter().GetResult();
+        Write(args[2], found == null ? "(no OCR engine)"
+            : string.Join(Environment.NewLine, found.Select(f => $"{f.Kind} {f.Area.X:0},{f.Area.Y:0},{f.Area.Width:0},{f.Area.Height:0}")));
+        return found == null ? 1 : 0;
+    }
+
+    // --test-scroll out.png : opens its own long, scrollable window with a fixed header, scrolled halfway down, and captures it.
     static int Scroll(string[] args)
     {
         string outPath = args[1];
@@ -205,13 +299,15 @@ internal static class TestHarness
                 var w = new System.Windows.Window { Title = "Ready Zoom and Record scroll test", Width = 700, Height = 520, Content = dock, Topmost = true, WindowStartupLocation = System.Windows.WindowStartupLocation.CenterScreen };
                 w.Show();
                 w.Activate();
-                await System.Threading.Tasks.Task.Delay(600);
+                await System.Threading.Tasks.Task.Delay(300);
+                sv.ScrollToVerticalOffset(sv.ScrollableHeight / 2);     // so the capture has to go back to the top first
+                await System.Threading.Tasks.Task.Delay(300);
                 var h = new System.Windows.Interop.WindowInteropHelper(w).Handle;
                 GetClientRect(h, out var cr);
                 var tl = new POINT(0, 0);
                 ClientToScreen(h, ref tl);
                 var area = new RECT(tl.X, tl.Y, tl.X + cr.Width, tl.Y + cr.Height);
-                var bmp = await ScrollCapture.RunAsync(area, h, true, 20000);
+                var bmp = await ScrollCapture.RunAsync(area, h, null, true, 20000);
                 w.Close();
                 if (bmp != null)
                 {

@@ -28,6 +28,8 @@ internal sealed class DrawWindow : Window
     int board;                                    // 0 = see-through, 1 = whiteboard, 2 = blackboard
     IntPtr hwnd;
     bool capturing;
+    readonly bool recording;                      // opened while recording: the drawing is recorded, the toolbar isn't
+    Window? toolWindow;
 
     static readonly Brush Clear = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0));   // nearly invisible, but still catches the mouse
     static readonly Brush White = new SolidColorBrush(Color.FromRgb(0xFA, 0xFA, 0xF7));
@@ -46,6 +48,7 @@ internal sealed class DrawWindow : Window
     {
         this.app = app;
         this.mon = mon;
+        recording = app.IsRecording;
         Title = "Ready Zoom and Record - draw on screen";
         WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
@@ -76,7 +79,7 @@ internal sealed class DrawWindow : Window
         row.Children.Add(Kit.IconButton(Icons.Close, "Stop drawing (Esc)", Close));
         toolbar = Kit.Bar(ann.WithOptions(row));
         toolbar.Margin = new Thickness(14, 14, 14, 0);
-        root.Children.Add(toolbar);
+        if (!recording) root.Children.Add(toolbar);
 
         osd = new Border
         {
@@ -96,7 +99,11 @@ internal sealed class DrawWindow : Window
             var b = mon.Bounds;
             SetWindowPos(hwnd, HWND_TOPMOST, b.Left, b.Top, b.Width, b.Height, SWP_NOACTIVATE);
         };
-        ContentRendered += (_, _) => ShowOsd("Draw on the screen  ·  W whiteboard, K blackboard  ·  Enter: capture  ·  Esc: stop", 2.6);
+        ContentRendered += (_, _) =>
+        {
+            if (recording) ShowToolWindow();
+            else ShowOsd("Draw on the screen  ·  W whiteboard, K blackboard  ·  Enter: capture  ·  Esc: stop", 2.6);
+        };
         PreviewKeyDown += OnKey;
         PreviewMouseWheel += (_, e) => { if ((Keyboard.Modifiers & ModifierKeys.Control) != 0) { ann.SizeStep(Math.Sign(e.Delta)); e.Handled = true; } };
         PreviewMouseRightButtonDown += (_, e) => { if (!toolbar.IsMouseOver && ann.IsTyping) { ann.CommitText(); e.Handled = true; } };
@@ -149,8 +156,12 @@ internal sealed class DrawWindow : Window
             osd.Opacity = 0;
             await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Render);
             await System.Threading.Tasks.Task.Delay(80);
-            try { DwmFlush(); } catch { }
-            var cap = Capture.Screen(mon.Bounds, !copy && app.Settings.CaptureCursor);
+            Capture cap;
+            using (DesktopIcons.Hide(app.Settings.HideDesktopIcons))
+            {
+                try { DwmFlush(); } catch { }
+                cap = Capture.Screen(mon.Bounds, !copy && app.Settings.CaptureCursor);
+            }
             toolbar.Visibility = Visibility.Visible;
             if (copy && app.Settings.CaptureSound) Shutter.Play();
             if (copy) ShowOsd(Output.CopyImage(cap.Bitmap) ? "Copied to the clipboard" : "The clipboard is busy; try again", 1.4);
@@ -180,6 +191,23 @@ internal sealed class DrawWindow : Window
         }
         catch (Exception ex) { Log.Error("draw grab", ex); return null; }
         finally { SetWindowDisplayAffinity(hwnd, WDA_NONE); }
+    }
+
+    /// <summary>
+    /// While recording, the toolbar goes in a small window of its own at the bottom left, left out of the video
+    /// (like the recording bar): the video shows what you draw, not the tools.
+    /// </summary>
+    void ShowToolWindow()
+    {
+        toolbar.Margin = new Thickness(0);
+        toolWindow = new Window { SizeToContent = SizeToContent.WidthAndHeight, Content = toolbar, Owner = this, Title = "Ready Zoom and Record - drawing tools" };
+        Floating.Prepare(toolWindow, false);
+        toolWindow.ContentRendered += (_, _) =>
+        {
+            GetWindowRect(new WindowInteropHelper(toolWindow).Handle, out var r);
+            Floating.Place(toolWindow, mon.Work.Left + 14, mon.Work.Bottom - r.Height - 14);
+        };
+        toolWindow.Show();
     }
 
     void ShowOsd(string text, double seconds)

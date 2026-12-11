@@ -133,6 +133,32 @@ internal sealed class TrayMenu : Window
 
     static string Tip(string what, string key) => key.Length == 0 ? what : $"{what} ({key})";
 
+    /// <summary>An on/off setting under a group of tiles. Checked and Unchecked rather than Click, so keyboard and screen readers work too.</summary>
+    CheckBox Option(string text, string tip, Func<bool> get, Action<bool> set, bool enabled = true)
+    {
+        var cb = new CheckBox { Content = text, IsChecked = get(), MinWidth = 0, ToolTip = tip, IsEnabled = enabled, Margin = new Thickness(0, 0, 8, 2) };
+        void OnChange(object? _, RoutedEventArgs __) { set(cb.IsChecked == true); app.Changed(); }
+        cb.Checked += OnChange;
+        cb.Unchecked += OnChange;
+        return cb;
+    }
+
+    /// <summary>Options in two columns that line up with each other, two to a row.</summary>
+    static Grid Options(params CheckBox[] boxes)
+    {
+        var g = new Grid { Margin = new Thickness(6, 4, 0, 0), Width = 4 * 100 - 6, HorizontalAlignment = HorizontalAlignment.Left };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(200) });
+        g.ColumnDefinitions.Add(new ColumnDefinition());
+        for (int i = 0; i < boxes.Length; i++)
+        {
+            if (i % 2 == 0) g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            Grid.SetRow(boxes[i], i / 2);
+            Grid.SetColumn(boxes[i], i % 2);
+            g.Children.Add(boxes[i]);
+        }
+        return g;
+    }
+
     void ShowMain()
     {
         var p = new StackPanel();
@@ -174,6 +200,11 @@ internal sealed class TrayMenu : Window
         cap.Children.Add(Tile("", "Full web page", Tip("Click a page in your browser: it is scrolled from top to bottom", Short(S.HotkeyWebPage)), () => app.CaptureScrolling(true)));
         cap.Children.Add(Tile("", "Captures folder", "Open the folder your captures are saved in", () => app.OpenFolder(S.SaveFolder)));
         p.Children.Add(cap);
+        p.Children.Add(Options(
+            Option("Mouse pointer", "Include the mouse pointer in pictures", () => S.CaptureCursor, v => S.CaptureCursor = v),
+            Option("Hide desktop icons", "Leave the icons on the desktop, and their names, out of pictures, and out of region and full-screen " +
+                   "recordings. They are hidden only while the screen is read (for a recording, until it stops), then come back.",
+                   () => S.HideDesktopIcons, v => S.HideDesktopIcons = v)));
 
         // ---- record
         p.Children.Add(Section("SCREEN RECORDING"));
@@ -192,13 +223,16 @@ internal sealed class TrayMenu : Window
         }
         rec.Children.Add(Tile("", "Videos folder", "Open the folder your recordings are saved in", () => app.OpenFolder(S.VideoFolder)));
         p.Children.Add(rec);
-        var audio = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(6, 4, 0, 0) };
-        var sys = new CheckBox { Content = "Computer sound", IsChecked = S.RecordSystemAudio, MinWidth = 0, Margin = new Thickness(0, 0, 18, 0), IsEnabled = !app.IsRecording };
-        sys.Click += (_, _) => { S.RecordSystemAudio = sys.IsChecked == true; app.Changed(); };
-        var mic = new CheckBox { Content = "Microphone", IsChecked = S.RecordMic, MinWidth = 0, IsEnabled = !app.IsRecording };
-        mic.Click += (_, _) => { S.RecordMic = mic.IsChecked == true; app.Changed(); };
-        audio.Children.Add(sys); audio.Children.Add(mic);
-        p.Children.Add(audio);
+        // These are fixed when a recording starts, so they wait while one is running.
+        bool idle = !app.IsRecording;
+        p.Children.Add(Options(
+            Option("Computer sound", "Record everything you would hear from the speakers or headphones",
+                   () => S.RecordSystemAudio, v => S.RecordSystemAudio = v, idle),
+            Option("Microphone", "Record the default microphone; the countdown shows its level",
+                   () => S.RecordMic, v => S.RecordMic = v, idle),
+            Option("Mouse pointer", "Show the mouse pointer in recordings", () => S.RecordCursor, v => S.RecordCursor = v, idle),
+            Option("Mouse clicks", "A ring where you click (yellow for the left button, blue for the right), in region and full-screen recordings",
+                   () => S.RecordShowClicks, v => S.RecordShowClicks = v, idle)));
 
         // ---- draw and zoom
         p.Children.Add(Section("DRAW AND ZOOM"));
@@ -214,6 +248,13 @@ internal sealed class TrayMenu : Window
         exit.Click += (_, _) => Do(app.ExitApp);
         DockPanel.SetDock(exit, Dock.Right);
         foot.Children.Add(exit);
+        var recentRow = new StackPanel { Orientation = Orientation.Horizontal };
+        recentRow.Children.Add(new TextBlock { Text = "\uE81C", FontFamily = Kit.Glyphs, FontSize = 14, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+        recentRow.Children.Add(new TextBlock { Text = "Recent", VerticalAlignment = VerticalAlignment.Center });
+        var recent = new Button { Content = recentRow, Padding = new Thickness(12, 4, 14, 4), Margin = new Thickness(0, 0, 6, 0), ToolTip = "Recent captures and recordings: open, edit, copy or find them again" };
+        recent.Click += (_, _) => Do(app.ShowHistory);
+        DockPanel.SetDock(recent, Dock.Right);
+        foot.Children.Add(recent);
         var tip = new TextBlock { Text = app.HotkeysPaused ? "Keyboard shortcuts are paused" : "Shortcuts are listed on each button", FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
         tip.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
         foot.Children.Add(tip);

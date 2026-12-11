@@ -124,7 +124,7 @@ internal sealed class AppSettings
     public bool LiveSmooth { get; set; } = true;
     public bool LiveAnimate { get; set; } = true;
     public ColorFilter LiveFilter { get; set; } = ColorFilter.None;
-    public WheelModifier LiveWheel { get; set; } = WheelModifier.CtrlAlt;
+    public WheelModifier LiveWheel { get; set; } = WheelModifier.CtrlShift;
     public bool LiveEscExits { get; set; } = true;
     public bool LiveFollowMonitors { get; set; } = true;
     public bool LiveShowLevel { get; set; } = true;
@@ -139,6 +139,7 @@ internal sealed class AppSettings
     public int CaptureDelay { get; set; } = 0;
     public bool CaptureMagnifier { get; set; } = true;
     public bool CaptureSound { get; set; } = false;          // a camera click when a picture is taken
+    public bool HideDesktopIcons { get; set; } = false;      // desktop icons hidden while capturing and recording
     public bool ShowNotifications { get; set; } = true;      // "Saved" and "Copied" messages (problems always show)
     public bool WindowShortcutActive { get; set; } = false;  // the window shortcut takes the active window instead of asking for a click
     public WindowCapture WindowCapture { get; set; } = WindowCapture.Auto;
@@ -152,6 +153,7 @@ internal sealed class AppSettings
     public int[]? LastRegion { get; set; }
     public bool ScrollToTopFirst { get; set; } = true;
     public int ScrollMaxHeight { get; set; } = 30000;
+    public bool ScrollKeepScreens { get; set; }
     public List<EditorApp> CustomEditors { get; set; } = new();
     public List<string> HiddenEditors { get; set; } = new();
 
@@ -182,9 +184,14 @@ internal sealed class AppSettings
     public bool RecordSystemAudio { get; set; } = true;
     public bool RecordMic { get; set; } = false;
     public bool RecordCursor { get; set; } = true;
+    public bool RecordShowClicks { get; set; } = false;      // rings where you click, in the video
+    public bool RecordShowKeys { get; set; } = false;        // shortcuts pressed, as a caption in the video
+    public bool RecordWebcam { get; set; } = false;          // the webcam in a corner of the video
+    public int WebcamSize { get; set; } = 1;                 // 0 small, 1 medium, 2 large
     public bool RecordCountdown { get; set; } = true;
     public bool RecordShowEditor { get; set; } = true;
     public double VideoMaxMB { get; set; } = 0;      // keep saved MP4s under this many MB; 0 = no limit
+    public bool VideoAskLimit { get; set; } = true;  // Save and Save as first offer the size limit in a small window
 
     // ---- Export: GIF ----
     public int GifFps { get; set; } = 12;
@@ -209,18 +216,20 @@ internal sealed class AppSettings
     public string FfmpegPath { get; set; } = "";
 
     // ---- Keyboard shortcuts ----
-    public string HotkeyStill { get; set; } = "Ctrl+Alt+1";
-    public string HotkeyLive { get; set; } = "Ctrl+Alt+2";
-    public string HotkeyLens { get; set; } = "Ctrl+Alt+3";
-    public string HotkeyZoomIn { get; set; } = "Ctrl+Alt+=";
-    public string HotkeyZoomOut { get; set; } = "Ctrl+Alt+-";
-    public string HotkeyRegion { get; set; } = "Ctrl+Alt+4";
-    public string HotkeyFullScreen { get; set; } = "Ctrl+Alt+5";
-    public string HotkeyWindow { get; set; } = "Ctrl+Alt+6";
-    public string HotkeyScroll { get; set; } = "Ctrl+Alt+7";
-    public string HotkeyRecord { get; set; } = "Ctrl+Alt+8";
-    public string HotkeyDraw { get; set; } = "Ctrl+Alt+9";
-    public string HotkeyCaptureMenu { get; set; } = "Ctrl+Alt+0";
+    // Ctrl+Shift rather than Ctrl+Alt: Alt closes browser right-click menus and shows the key letters in Explorer's menus,
+    // so a menu couldn't be zoomed into or captured. (Saved shortcuts are kept; these are for new installs and Reset.)
+    public string HotkeyStill { get; set; } = "Ctrl+Shift+1";
+    public string HotkeyLive { get; set; } = "Ctrl+Shift+2";
+    public string HotkeyLens { get; set; } = "Ctrl+Shift+3";
+    public string HotkeyZoomIn { get; set; } = "Ctrl+Shift+=";
+    public string HotkeyZoomOut { get; set; } = "Ctrl+Shift+-";
+    public string HotkeyRegion { get; set; } = "Ctrl+Shift+4";
+    public string HotkeyFullScreen { get; set; } = "Ctrl+Shift+5";
+    public string HotkeyWindow { get; set; } = "Ctrl+Shift+6";
+    public string HotkeyScroll { get; set; } = "Ctrl+Shift+7";
+    public string HotkeyRecord { get; set; } = "Ctrl+Shift+8";
+    public string HotkeyDraw { get; set; } = "Ctrl+Shift+9";
+    public string HotkeyCaptureMenu { get; set; } = "Ctrl+Shift+0";
     public string HotkeyLastRegion { get; set; } = "";
     public string HotkeyWindowList { get; set; } = "";
     public string HotkeyWebPage { get; set; } = "";
