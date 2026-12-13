@@ -6,6 +6,7 @@ namespace ReadyZoom;
 /// <summary>
 /// Writes an MP4 with Media Foundation's sink writer, sharing the recorder's Direct3D device so color conversion
 /// and H.264/HEVC encoding stay on the graphics card. Video arrives as BGRA textures, audio as 16-bit stereo PCM.
+/// Without a device (the recording window's effects) frames come from memory instead: <see cref="WriteFrame"/>.
 /// </summary>
 internal sealed unsafe class MfWriter : IDisposable
 {
@@ -42,6 +43,9 @@ internal sealed unsafe class MfWriter : IDisposable
     static readonly Guid MFVideoFormat_H264 = new("34363248-0000-0010-8000-00AA00389B71");
     static readonly Guid MFVideoFormat_HEVC = new("43564548-0000-0010-8000-00AA00389B71");
     static readonly Guid MFVideoFormat_RGB32 = new("00000016-0000-0010-8000-00AA00389B71");
+    static readonly Guid MFVideoFormat_NV12 = new("3231564E-0000-0010-8000-00AA00389B71");
+    static readonly Guid MF_MT_YUV_MATRIX = new("3e23d450-2c75-4d25-a00e-b91670d12327");
+    static readonly Guid MF_MT_VIDEO_NOMINAL_RANGE = new("c21b8ee5-b956-4071-8daf-325edf5cab11");
     static readonly Guid MFAudioFormat_AAC = new("00001610-0000-0010-8000-00AA00389B71");
     static readonly Guid MFAudioFormat_PCM = new("00000001-0000-0010-8000-00AA00389B71");
     static Guid IID_ID3D11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
@@ -50,6 +54,7 @@ internal sealed unsafe class MfWriter : IDisposable
     uint videoStream, audioStream;
     readonly bool hasAudio;
     readonly int width, height;
+    readonly bool nv12In;          // frames from memory: converted to NV12 here, on every core (the writer's own converter uses one)
     bool started, finalized;
     public string Codec { get; private set; } = "H.264";
 
@@ -70,12 +75,16 @@ internal sealed unsafe class MfWriter : IDisposable
     public MfWriter(string path, IntPtr d3dDevice, int width, int height, int fps, uint bitrate, bool audio)
     {
         this.width = width; this.height = height; hasAudio = audio;
+        nv12In = d3dDevice == IntPtr.Zero && width % 2 == 0 && height % 2 == 0;
         Check(MFStartup(0x00020070, 0), "MFStartup");
         started = true;
         try
         {
-            Check(MFCreateDXGIDeviceManager(out uint token, out manager), "MFCreateDXGIDeviceManager");
-            Check(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, int>)V(manager, 7))(manager, d3dDevice, token), "ResetDevice");
+            if (d3dDevice != IntPtr.Zero)
+            {
+                Check(MFCreateDXGIDeviceManager(out uint token, out manager), "MFCreateDXGIDeviceManager");
+                Check(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, int>)V(manager, 7))(manager, d3dDevice, token), "ResetDevice");
+            }
 
             bool hevc = width > 4096 || height > 2304;     // beyond H.264's usual hardware limit
             Exception? last = null;
@@ -102,7 +111,7 @@ internal sealed unsafe class MfWriter : IDisposable
         {
             Check(MFCreateAttributes(out attrs, 2), "MFCreateAttributes");
             SetU32(attrs, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
-            SetUnknown(attrs, MF_SINK_WRITER_D3D_MANAGER, manager);
+            if (manager != IntPtr.Zero) SetUnknown(attrs, MF_SINK_WRITER_D3D_MANAGER, manager);
             Check(MFCreateSinkWriterFromURL(path, IntPtr.Zero, attrs, out writer), "MFCreateSinkWriterFromURL");
 
             Check(MFCreateMediaType(out outType), "MFCreateMediaType");
@@ -114,18 +123,20 @@ internal sealed unsafe class MfWriter : IDisposable
             SetU64(outType, MF_MT_FRAME_RATE, Pair(fps, 1));
             SetU64(outType, MF_MT_PIXEL_ASPECT_RATIO, Pair(1, 1));
             if (!hevc) SetU32(outType, MF_MT_MPEG2_PROFILE, 100);           // H.264 High profile
+            if (nv12In) { SetU32(outType, MF_MT_YUV_MATRIX, 1); SetU32(outType, MF_MT_VIDEO_NOMINAL_RANGE, 2); }   // BT.709, 16–235
             uint vs;
             Check(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint*, int>)V(writer, 3))(writer, outType, &vs), "AddStream (video)");
             videoStream = vs;
 
             Check(MFCreateMediaType(out inType), "MFCreateMediaType");
             SetGuid(inType, MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            SetGuid(inType, MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+            SetGuid(inType, MF_MT_SUBTYPE, nv12In ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
             SetU32(inType, MF_MT_INTERLACE_MODE, 2);
             SetU64(inType, MF_MT_FRAME_SIZE, Pair(width, height));
             SetU64(inType, MF_MT_FRAME_RATE, Pair(fps, 1));
             SetU64(inType, MF_MT_PIXEL_ASPECT_RATIO, Pair(1, 1));
-            SetU32(inType, MF_MT_DEFAULT_STRIDE, (uint)(width * 4));
+            SetU32(inType, MF_MT_DEFAULT_STRIDE, (uint)(nv12In ? width : width * 4));
+            if (nv12In) { SetU32(inType, MF_MT_YUV_MATRIX, 1); SetU32(inType, MF_MT_VIDEO_NOMINAL_RANGE, 2); }
             Check(((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, int>)V(writer, 4))(writer, videoStream, inType, IntPtr.Zero), "SetInputMediaType (video)");
             Release(ref outType); Release(ref inType);
 
@@ -171,6 +182,54 @@ internal sealed unsafe class MfWriter : IDisposable
         }
         finally { Release(ref sample); Release(ref buffer); }
     }
+
+    /// <summary>Queues one video frame from memory: width × height pixels, 0x00RRGGBB, top row first (copied right away).</summary>
+    public void WriteFrame(uint[] pixels, long time100ns, long duration100ns)
+    {
+        IntPtr buffer = IntPtr.Zero, sample = IntPtr.Zero;
+        try
+        {
+            uint len = (uint)(nv12In ? width * height * 3 / 2 : width * height * 4);
+            Check(MFCreateMemoryBuffer(len, out buffer), "MFCreateMemoryBuffer");
+            byte* data; uint max, cur;
+            Check(((delegate* unmanaged[Stdcall]<IntPtr, byte**, uint*, uint*, int>)V(buffer, 3))(buffer, &data, &max, &cur), "Lock");
+            fixed (uint* p = pixels)
+            {
+                if (nv12In) ToNv12(p, data);
+                else System.Buffer.MemoryCopy(p, data, len, len);
+            }
+            ((delegate* unmanaged[Stdcall]<IntPtr, int>)V(buffer, 4))(buffer);
+            Check(((delegate* unmanaged[Stdcall]<IntPtr, uint, int>)V(buffer, 6))(buffer, len), "SetCurrentLength");
+            WriteBuffer(videoStream, buffer, time100ns, duration100ns, ref sample);
+        }
+        finally { Release(ref sample); Release(ref buffer); }
+    }
+
+    /// <summary>0x00RRGGBB pixels to NV12 (BT.709, 16–235): a luma plane, then the color at half size, a row pair at a time.</summary>
+    void ToNv12(uint* src, byte* dst)
+    {
+        int w = width, h = height;
+        IntPtr sI = (IntPtr)src, dI = (IntPtr)dst;
+        System.Threading.Tasks.Parallel.For(0, h / 2, j =>
+        {
+            uint* s0 = (uint*)sI + (long)(2 * j) * w, s1 = s0 + w;
+            byte* y0 = (byte*)dI + (long)(2 * j) * w, y1 = y0 + w;
+            byte* uv = (byte*)dI + (long)w * h + (long)j * w;
+            for (int x = 0; x < w; x += 2)
+            {
+                uint a = s0[x], b = s0[x + 1], c = s1[x], d = s1[x + 1];
+                y0[x] = Luma(a); y0[x + 1] = Luma(b); y1[x] = Luma(c); y1[x + 1] = Luma(d);
+                int r = (int)((a >> 16 & 255) + (b >> 16 & 255) + (c >> 16 & 255) + (d >> 16 & 255));
+                int g = (int)((a >> 8 & 255) + (b >> 8 & 255) + (c >> 8 & 255) + (d >> 8 & 255));
+                int bl = (int)((a & 255) + (b & 255) + (c & 255) + (d & 255));
+                // ×1024 fixed point, on the sum of four pixels (hence the extra >> 2)
+                uv[x] = (byte)Math.Clamp(128 + ((-103 * r - 347 * g + 450 * bl + 2048) >> 12), 16, 240);
+                uv[x + 1] = (byte)Math.Clamp(128 + ((450 * r - 409 * g - 41 * bl + 2048) >> 12), 16, 240);
+            }
+        });
+    }
+
+    static byte Luma(uint p) => (byte)(16 + ((187 * (int)(p >> 16 & 255) + 629 * (int)(p >> 8 & 255) + 63 * (int)(p & 255) + 512) >> 10));
 
     public void WriteAudio(byte[] pcm, long time100ns, long duration100ns)
     {

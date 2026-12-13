@@ -81,7 +81,12 @@ internal static class Kit
         b.MouseLeave += (_, _) => { if (!IsSelected(b)) b.Background = Brushes.Transparent; };
         b.MouseLeftButtonDown += (_, e) => e.Handled = true;
         b.MouseLeftButtonUp += (_, e) => { e.Handled = true; click(); };
-        if (rightClick != null) b.PreviewMouseRightButtonDown += (_, e) => { e.Handled = true; rightClick(); };
+        if (rightClick != null)
+        {
+            // On the release, as the other right-click menus: a list opened on the press would close again on it.
+            b.PreviewMouseRightButtonDown += (_, e) => e.Handled = true;
+            b.PreviewMouseRightButtonUp += (_, e) => { e.Handled = true; rightClick(); };
+        }
         return b;
     }
 
@@ -898,6 +903,12 @@ internal sealed class CutMark : Mark
 
     public override DrawTool Kind => DrawTool.Cutout;
 
+    /// <summary>
+    /// A whole capture laid out on the editor's canvas (Add capture), not a copied part: it stays under the drawings,
+    /// keeps its shape when resized (unless Shift is held), and the canvas grows to keep it on.
+    /// </summary>
+    public bool IsCapture { get; init; }
+
     /// <summary>Resizing stretches the copy (a zoomed-in callout, say).</summary>
     public override Rect? Frame { get { var r = Area; r.Offset(Offset); return r; } }
 
@@ -958,7 +969,7 @@ internal sealed class CutMark : Mark
 
 /// <summary>
 /// Drawing on top of a picture or the screen, shared by still zoom, draw on screen and the capture editor: select and
-/// move, pen, highlighter, line, arrow, rectangle, ellipse, text, pixelate, copy a part, and eraser, with colors
+/// move, pen, highlighter, line, arrow, rectangle, ellipse, text, pixelate, copy a part (copy &amp; cut in the editor), and eraser, with colors
 /// (your own too), thickness, fill, text formatting and undo/redo. Every drawing stays an object that can be selected,
 /// moved and changed. Drawing units are whatever the host's picture uses; <see cref="Zoom"/> tells how many screen
 /// units one drawing unit covers, so new drawings have the same on-screen size at any zoom.
@@ -1003,9 +1014,24 @@ internal sealed class Annotator
     public Func<Rect, BitmapSource?>? Crop { get; set; }
     /// <summary>Crops the host's picture to a rectangle (drawing units). The crop tool only shows when set.</summary>
     public Action<Rect>? CropPicture { get; set; }
+    /// <summary>
+    /// The picture with the drawings on it under an area (drawing units), see-through outside the outline (which is
+    /// relative to the area's top-left; null = the whole rectangle). Copy &amp; Cut only shows when set.
+    /// </summary>
+    public Func<Rect, Geometry?, BitmapSource?>? Snapshot { get; set; }
+    /// <summary>Makes the picture white under an area (and outline); returns how to undo and redo it, null when it couldn't.</summary>
+    public Func<Rect, Geometry?, (Action Undo, Action Redo)?>? ClearPicture { get; set; }
+    /// <summary>Where a picture pasted from another app goes: the middle of what shows (the middle of the picture when not set).</summary>
+    public Func<Point>? ViewCenter { get; set; }
+    /// <summary>The picture under the drawings, so an outline being dragged can take a color that shows on it (red when not set).</summary>
+    public Func<BitmapSource?>? Backdrop { get; set; }
     public Action<string, double>? Message { get; set; }
     /// <summary>Called when the user starts drawing (still zoom uses it to stop panning).</summary>
     public Action? DrawingStarted { get; set; }
+    /// <summary>A floating capture was moved or resized (the editor grows the canvas to keep it on).</summary>
+    public Action? CaptureMoved { get; set; }
+    /// <summary>Makes the canvas just big enough for the captures and drawings; a selected capture offers it when set.</summary>
+    public Action? FitCanvas { get; set; }
     /// <summary>Something was drawn, changed, undone or redone.</summary>
     public event Action? Changed;
 
@@ -1032,16 +1058,54 @@ internal sealed class Annotator
     object? editBefore;
     bool editIsNew;
 
-    enum Drag { None, Move, Pen, Shape, Pixel, CutRect, CutFree, Erase, Grip, TextBox, Bubble, CropNew, CropMove }
+    enum Drag { None, Move, Pen, Shape, Pixel, CutRect, CutFree, Erase, Grip, TextBox, Bubble, CropNew, CropMove, Band, MoveGroup, AreaRect, AreaEllipse, AreaFree }
     Drag drag;
     Point downAt;
     Mark? dragMark;
     Vector dragFrom;
     bool moved;
     TextMark? clickedText;
-    Rectangle? preview;
-    Polyline? lasso;
+    // The outline of what is being dragged over (a box, an ellipse or a loop): dashes on a white line, so it shows on any
+    // picture, red, or blue where the picture under it is reddish.
+    readonly Path dragHalo = new() { Stroke = Brushes.White, StrokeLineJoin = PenLineJoin.Round, IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+    readonly Path dragInk = new() { StrokeDashArray = new DoubleCollection { 4, 3 }, StrokeLineJoin = PenLineJoin.Round, IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+    PolyLineSegment? lasso;               // the loop being drawn around a part
+    static readonly Color OutlineRed = Color.FromRgb(0xE8, 0x11, 0x23), OutlineBlue = Color.FromRgb(0x1E, 0x6F, 0xFF);
+    static readonly Brush RedInk = Kit.Frozen(new SolidColorBrush(OutlineRed)), BlueInk = Kit.Frozen(new SolidColorBrush(OutlineBlue)),
+        RedTint = Kit.Frozen(new SolidColorBrush(Color.FromArgb(0x22, 0xE8, 0x11, 0x23))),
+        BlueTint = Kit.Frozen(new SolidColorBrush(Color.FromArgb(0x22, 0x1E, 0x6F, 0xFF)));
+    BitmapSource? thumbOf;                // a small copy of the backdrop, to see the colors under an outline
+    byte[]? thumb;
+    int thumbW, thumbH;
     double selZoom = -1;
+
+    // Several drawings selected together (dragged around with Select and move, Shift+click, Ctrl+A): moved and deleted together.
+    readonly List<Mark> group = new();
+    readonly List<Rectangle> groupFrames = new();
+    readonly List<(Mark m, Vector from)> groupFrom = new();
+
+    // Copy & Cut: the part of the picture selected (its outline relative to its top-left; null = the whole rectangle),
+    // the bar beside it, and the last part copied or cut, which Paste puts back as a piece that can be moved.
+    Rect? area;
+    Geometry? areaShape;
+    bool areaCut;
+    readonly Path areaOuter = new() { Stroke = Brushes.White, StrokeLineJoin = PenLineJoin.Round, Visibility = Visibility.Collapsed };
+    readonly Path areaInner = new() { Stroke = RedInk, StrokeDashArray = new DoubleCollection { 4, 3 }, StrokeLineJoin = PenLineJoin.Round, Visibility = Visibility.Collapsed };
+    readonly Canvas chrome = new();       // what can be clicked on the picture itself (the Copy & Cut bar)
+    Border? areaBar;
+    sealed class Piece
+    {
+        public BitmapSource Picture = null!;
+        public Rect At;
+        public Geometry? Shape;
+        public bool WasCut;
+        public uint Clipboard;            // the clipboard's sequence number after it was put there (0: it couldn't be)
+        public int Pasted;
+    }
+    Piece? piece;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern uint GetClipboardSequenceNumber();
 
     // Grab points: the 8 around a box, the two ends of a line or arrow, a bubble's tail.
     // Emoji, symbols, stamps and text also have a round Turn grab point just beyond each corner, which rotates them.
@@ -1078,8 +1142,13 @@ internal sealed class Annotator
         overlay.Children.Add(cropFrame);
         overlay.Children.Add(selOuter);
         overlay.Children.Add(selInner);
+        overlay.Children.Add(areaOuter);
+        overlay.Children.Add(areaInner);
+        overlay.Children.Add(dragHalo);
+        overlay.Children.Add(dragInk);
         Surface.Children.Add(layer);
         Surface.Children.Add(overlay);
+        Surface.Children.Add(chrome);
         Surface.PreviewMouseLeftButtonDown += OnDown;
         Surface.PreviewMouseMove += OnMove;
         Surface.PreviewMouseLeftButtonUp += OnUp;
@@ -1089,7 +1158,7 @@ internal sealed class Annotator
 
     /// <summary>Tools worth starting with next time (the others are one-off jobs).</summary>
     static DrawTool Keepable(DrawTool t) =>
-        t is DrawTool.Eraser or DrawTool.Pixelate or DrawTool.Select or DrawTool.Cutout or DrawTool.Crop or DrawTool.Emoji ? DrawTool.Pen : t;
+        t is DrawTool.Eraser or DrawTool.Pixelate or DrawTool.Select or DrawTool.Cutout or DrawTool.Crop or DrawTool.Emoji or DrawTool.CopyCut ? DrawTool.Pen : t;
 
     public void SaveTo(AppSettings s)
     {
@@ -1190,7 +1259,7 @@ internal sealed class Annotator
             into.Children.Add(b);
         }
         void Group() { if (vertical) into.Children.Add(Kit.LineAcross()); }
-        Add(DrawTool.Select, Icons.Select, "Select and move: drag any drawing to move it, double-click text to change it (V)");
+        Add(DrawTool.Select, Icons.Select, "Select and move: drag any drawing to move it, or drag around several (Shift+click adds one) to move them together; double-click text to change it (V)");
         Group();
         Add(DrawTool.Pen, Icons.Pen, "Pen (P)");
         Add(DrawTool.Highlighter, Icons.Highlighter, "Highlighter (H)");
@@ -1204,9 +1273,11 @@ internal sealed class Annotator
         Add(DrawTool.Bubble, Icons.Bubble, "Speech bubble: drag a box for it, then type; drag the yellow point to aim the tail (B)");
         Add(DrawTool.Counter, Icons.Counter, "Counter: click to place 1, then 2, 3… (N)");
         Add(DrawTool.Emoji, Icons.Emoji, "Emoji, symbols and rubber stamps: choose one, then click where it goes (J)", b => EmojiMenu(b, PickEmoji));
-        if (Pixelate != null || Crop != null || CropPicture != null) Group();
+        if (Pixelate != null || Crop != null || CropPicture != null || Snapshot != null) Group();
         if (Pixelate != null) Add(DrawTool.Pixelate, Icons.Pixelate, "Pixelate: drag over anything private (X)");
-        if (Crop != null) Add(DrawTool.Cutout, Icons.Cutout, "Copy a part: drag around part of the picture, then drag the copy where you want it (M)");
+        // Copy & Cut (the editor) takes the place of Copy a part (drawing on the screen and still zoom).
+        if (Snapshot != null) Add(DrawTool.CopyCut, Icons.CopyCut, "Copy & Cut: drag over a part of the picture, then Copy or Cut it on the bar beside it (S)");
+        else if (Crop != null) Add(DrawTool.Cutout, Icons.Cutout, "Copy a part: drag around part of the picture, then drag the copy where you want it (M)");
         if (CropPicture != null) Add(DrawTool.Crop, Icons.Crop, "Crop: drag over the part to keep, then press Enter (C)");
         Group();
         Add(DrawTool.Eraser, Icons.Eraser, "Eraser: click or drag over a drawing to remove it (E)");
@@ -1253,15 +1324,24 @@ internal sealed class Annotator
         return stack;
     }
 
-    /// <summary>A drawing is selected (Edit › Delete has something to delete).</summary>
-    public bool HasSelection => selected != null;
+    /// <summary>A drawing is selected, or several are (Edit › Delete has something to delete).</summary>
+    public bool HasSelection => selected != null || group.Count > 0;
+    /// <summary>Copy &amp; Cut has a part of the picture selected.</summary>
+    public bool HasArea => area != null && !areaCut;
 
-    /// <summary>The tools this editor has (pixelate, copy a part and crop need a picture under the drawing).</summary>
+    /// <summary>A tool's button in the tool strip (null when it has none), so the host can give it a longer tip.</summary>
+    public Border? ToolButton(DrawTool t) => toolButtons.GetValueOrDefault(t);
+
+    /// <summary>
+    /// The tools this editor has (pixelate, copy a part and crop need a picture under the drawing; Copy &amp; Cut needs
+    /// one to cut from, and takes the place of copy a part).
+    /// </summary>
     public bool HasTool(DrawTool t) => t switch
     {
         DrawTool.Pixelate => Pixelate != null,
-        DrawTool.Cutout => Crop != null,
+        DrawTool.Cutout => Crop != null && Snapshot == null,
         DrawTool.Crop => CropPicture != null,
+        DrawTool.CopyCut => Snapshot != null,
         _ => true,
     };
 
@@ -1430,17 +1510,31 @@ internal sealed class Annotator
         if (row == null) return;
         row.Children.Clear();
         var m = Current;
+        if (group.Count > 1)
+        {
+            row.Children.Add(Caption($"{group.Count} drawings"));
+            row.Children.Add(Kit.Hint("Drag any of them to move them all. Shift+click adds one or takes it off; Delete removes them; Esc lets go."));
+            row.Children.Add(Kit.Separator());
+            row.Children.Add(Kit.IconButton(Icons.Trash, "Delete these drawings (Delete)", DeleteSelected));
+            return;
+        }
         if (Tool == DrawTool.Crop && m == null)
         {
             CropOptions();
             return;
         }
-        if (m == null && Tool == DrawTool.Select)
+        if (Tool == DrawTool.CopyCut && m == null)
         {
-            row.Children.Add(Kit.Hint("Drag a drawing to move it, or its grab points to resize it; the blue dots beyond the corners of an emoji or text rotate it. Double-click a text to change it."));
+            AreaOptions();
             return;
         }
-        if (m != null && m != editing) row.Children.Add(Caption(m is EmojiMark sm && EmojiArt.IsStamp(sm.Emoji) ? "Stamp" : KindName(m.Kind)));
+        if (m == null && Tool == DrawTool.Select)
+        {
+            row.Children.Add(Kit.Hint("Drag a drawing to move it, or its grab points to resize it. Drag around several (or Shift+click them, or Ctrl+A for all) to move them together. Double-click a text to change it."));
+            return;
+        }
+        if (m != null && m != editing)
+            row.Children.Add(Caption(m is EmojiMark sm && EmojiArt.IsStamp(sm.Emoji) ? "Stamp" : m is CutMark { IsCapture: true } ? "Capture" : KindName(m.Kind)));
         switch (m?.Kind ?? Tool)
         {
             case DrawTool.Pen:
@@ -1655,6 +1749,7 @@ internal sealed class Annotator
     {
         DrawTool.Select => "Select and move",
         DrawTool.Cutout => "Copy a part",
+        DrawTool.CopyCut => "Copy & Cut: drag over a part",
         DrawTool.Bubble => "Speech bubble",
         DrawTool.Emoji => "Emoji: click where it goes",
         _ => t.ToString(),
@@ -1669,6 +1764,29 @@ internal sealed class Annotator
         DrawTool.Bubble => "Speech bubble",
         _ => t.ToString(),
     };
+
+    /// <summary>Copy &amp; Cut's options: the outline to select with, and the border and shadow of pasted pieces.</summary>
+    void AreaOptions()
+    {
+        var row = options!;
+        row.Children.Add(Caption("Select"));
+        foreach (var (shape, name, tip) in new[]
+                 {
+                     (AreaShape.Rectangle, "Rectangle", "Drag a rectangle (Shift: a square)"),
+                     (AreaShape.Ellipse, "Ellipse", "Drag an ellipse (Shift: a circle)"),
+                     (AreaShape.Freehand, "Freehand", "Draw around the part"),
+                 })
+            row.Children.Add(Kit.Chip(name, tip, () => { O.CopyShape = shape; RefreshUi(); }, O.CopyShape == shape));
+        row.Children.Add(Kit.Separator());
+        row.Children.Add(Caption("Pasted"));
+        row.Children.Add(Kit.Chip("Border", "Pasted pieces get a border in the drawing color and thickness (select one to change it)",
+            () => { O.CutBorder = !O.CutBorder; RefreshUi(); }, O.CutBorder));
+        row.Children.Add(Kit.Chip("Shadow", "Pasted pieces get a soft shadow (select one to change it)",
+            () => { O.CutShadow = !O.CutShadow; RefreshUi(); }, O.CutShadow));
+        row.Children.Add(Kit.Hint(area == null ? "Drag over the part to copy or cut; a bar beside it has Copy and Cut"
+            : areaCut ? "Paste puts the cut part back as a piece you can drag anywhere"
+            : "Copy or Cut on the bar (Ctrl+C, Ctrl+X); Delete makes it white; Esc lets go"));
+    }
 
     void CropOptions()
     {
@@ -1754,6 +1872,16 @@ internal sealed class Annotator
             () => Option(x => x is CutMark, x => x.Look.Border = !border, () => O.CutBorder = !border), border));
         row.Children.Add(Kit.Chip("Shadow", "A soft shadow under the copy",
             () => Option(x => x is CutMark, x => x.Look.Shadow = !shadow, () => O.CutShadow = !shadow), shadow));
+        if (c is { IsCapture: true })
+        {
+            if (FitCanvas != null)
+            {
+                row.Children.Add(Kit.Separator());
+                row.Children.Add(Kit.Chip("Fit the canvas", "Make the canvas just big enough for the captures and the drawings (Ctrl+Z undoes it)", FitCanvas, false));
+            }
+            row.Children.Add(Kit.Hint("Drag it anywhere, or a corner to resize it (Shift stretches it). Shift+click its drawings to move them with it."));
+            return;
+        }
         row.Children.Add(Kit.Hint(c == null
             ? "Drag around part of the picture to copy it"
             : "Drag the copy to move it; the color and thickness buttons set its border"));
@@ -2189,8 +2317,11 @@ internal sealed class Annotator
             case Key.B when ctrl && Current is TextMark: ToggleText(TextFlag.Bold); return true;
             case Key.I when ctrl && Current is TextMark: ToggleText(TextFlag.Italic); return true;
             case Key.U when ctrl && Current is TextMark: ToggleText(TextFlag.Underline); return true;
+            case Key.A when ctrl: SelectAll(); return true;
             case Key.Delete: case Key.Back:
-                if (selected != null) DeleteSelected(); else ClearAll();
+                if (selected != null || group.Count > 0) DeleteSelected();
+                else if (HasArea) CutArea(false);
+                else ClearAll();
                 return true;
             case Key.OemOpenBrackets: SizeStep(-1); return true;
             case Key.OemCloseBrackets: SizeStep(1); return true;
@@ -2204,7 +2335,8 @@ internal sealed class Annotator
             Key.V => DrawTool.Select, Key.P => DrawTool.Pen, Key.H => DrawTool.Highlighter, Key.L => DrawTool.Line,
             Key.A => DrawTool.Arrow, Key.R => DrawTool.Rectangle, Key.O => DrawTool.Ellipse, Key.T => DrawTool.Text,
             Key.B => DrawTool.Bubble, Key.N => DrawTool.Counter, Key.J => DrawTool.Emoji,
-            Key.E => DrawTool.Eraser, Key.X when Pixelate != null => DrawTool.Pixelate, Key.M when Crop != null => DrawTool.Cutout,
+            Key.E => DrawTool.Eraser, Key.X when Pixelate != null => DrawTool.Pixelate,
+            Key.S or Key.M when Snapshot != null => DrawTool.CopyCut, Key.M when Crop != null => DrawTool.Cutout,
             Key.C when CropPicture != null => DrawTool.Crop, _ => null,
         };
         if (t == null) return false;
@@ -2225,7 +2357,8 @@ internal sealed class Annotator
         if (MenuOpen) { ClosePopup(); return true; }
         if (editing != null) { EndEdit(); return true; }
         if (cropArea != null) { CancelCrop(); return true; }
-        if (selected != null) { Select(null); return true; }
+        if (area != null) { ClearArea(); RefreshUi(); return true; }
+        if (selected != null || group.Count > 0) { Select(null); return true; }
         return false;
     }
 
@@ -2235,8 +2368,11 @@ internal sealed class Annotator
     {
         ClosePopup();
         EndEdit();
-        if ((t == DrawTool.Pixelate && Pixelate == null) || (t == DrawTool.Cutout && Crop == null) || (t == DrawTool.Crop && CropPicture == null)) t = DrawTool.Pen;
+        if (t == DrawTool.Cutout && Snapshot != null) t = DrawTool.CopyCut;      // the editor has Copy & Cut in its place
+        if ((t == DrawTool.Pixelate && Pixelate == null) || (t == DrawTool.Cutout && Crop == null) || (t == DrawTool.Crop && CropPicture == null)
+            || (t == DrawTool.CopyCut && Snapshot == null)) t = DrawTool.Pen;
         if (t != DrawTool.Crop) ClearCrop();
+        if (t != DrawTool.CopyCut) ClearArea();
         Tool = t;
         if (t != DrawTool.Select) Select(null, false);
         Surface.Cursor = t switch { DrawTool.Text => Cursors.IBeam, DrawTool.Select => Cursors.Arrow, _ => Cursors.Cross };
@@ -2328,13 +2464,64 @@ internal sealed class Annotator
 
     void Select(Mark? m, bool refresh = true)
     {
+        group.Clear();
         selected = m;
         UpdateSelBox();
         if (refresh) RefreshUi();
     }
 
+    /// <summary>Several drawings selected together (one is a plain selection).</summary>
+    void SelectGroup(IEnumerable<Mark> marks)
+    {
+        var list = marks.Distinct().Where(m => layer.Children.Contains(m.Visual)).ToList();
+        if (list.Count <= 1) { Select(list.FirstOrDefault()); return; }
+        selected = null;
+        group.Clear();
+        group.AddRange(list);
+        UpdateSelBox();
+        RefreshUi();
+    }
+
+    /// <summary>Ctrl+A: every drawing, to move or delete them together.</summary>
+    public void SelectAll()
+    {
+        EndEdit();
+        ClearCrop();
+        ClearArea();
+        if (!HasDrawings) { Message?.Invoke("There are no drawings to select", 1.4); return; }
+        if (Tool != DrawTool.Select) SetTool(DrawTool.Select, false);
+        SelectGroup(Marks());
+        if (group.Count > 1) Message?.Invoke($"All {group.Count} drawings: drag one to move them all", 1.8);
+    }
+
+    /// <summary>A frame around each drawing of the group.</summary>
+    void UpdateGroup()
+    {
+        group.RemoveAll(m => !layer.Children.Contains(m.Visual));
+        foreach (var r in groupFrames) overlay.Children.Remove(r);
+        groupFrames.Clear();
+        double z = Z;
+        foreach (var m in group)
+        {
+            var b = m.Bounds;
+            if (b.IsEmpty) continue;
+            b.Inflate(3 / z, 3 / z);
+            foreach (var (stroke, w, dashed) in new[] { (selOuter.Stroke, 3.0, false), (selInner.Stroke, 1.5, true) })
+            {
+                var r = new Rectangle { Stroke = stroke, StrokeThickness = w / z, Width = b.Width, Height = b.Height };
+                if (dashed) r.StrokeDashArray = new DoubleCollection { 4, 3 };
+                Canvas.SetLeft(r, b.X);
+                Canvas.SetTop(r, b.Y);
+                overlay.Children.Add(r);
+                groupFrames.Add(r);
+            }
+        }
+    }
+
     void UpdateSelBox()
     {
+        UpdateGroup();
+        UpdateArea();
         UpdateCrop();
         UpdateGrips();
         var m = Current;
@@ -2620,6 +2807,8 @@ internal sealed class Annotator
                 if (r.IsEmpty || r.Width * Z < 3 || r.Height * Z < 3) return;
             }
             if (m is EmojiMark em) r = Kept(r, grip, 12 / Z, EmojiArt.Aspect(em.Emoji));
+            if (m is CutMark { IsCapture: true } && gripBox.Height > 0 && (Keyboard.Modifiers & ModifierKeys.Shift) == 0)
+                r = Kept(r, grip, 12 / Z, gripBox.Width / gripBox.Height);       // a capture keeps its shape; Shift stretches it
             if (gripAngle != 0)
             {
                 // Where the new box's corner ends up once rotated as before; the drawing turns about its own corner,
@@ -2675,6 +2864,7 @@ internal sealed class Annotator
         }
         m.MoveDone();
         RefocusEditor();
+        if (moved && m is CutMark { IsCapture: true }) CaptureMoved?.Invoke();
     }
 
     // ------------------------------------------------------------------ crop (the capture editor)
@@ -2724,6 +2914,15 @@ internal sealed class Annotator
 
     public void DeleteSelected()
     {
+        if (group.Count > 0)
+        {
+            var gone = group.Select(x => (m: x, i: layer.Children.IndexOf(x.Visual))).Where(x => x.i >= 0).OrderBy(x => x.i).ToList();
+            foreach (var (x, _) in gone) Detach(x);
+            Push(new Op(() => { foreach (var (x, i) in gone) Attach(x, i); }, () => { foreach (var (x, _) in gone) Detach(x); }));
+            Select(null);
+            Message?.Invoke($"Deleted {gone.Count} drawings (Ctrl+Z brings them back)", 1.6);
+            return;
+        }
         if (selected is not Mark m) return;
         RemoveMark(m);
         Select(null);
@@ -2741,6 +2940,7 @@ internal sealed class Annotator
 
     void OnDown(object sender, MouseButtonEventArgs e)
     {
+        if (chrome.IsMouseOver) return;           // the Copy & Cut bar takes its own clicks
         ClosePopup();
         var p = e.GetPosition(Surface);
         if (editing != null)
@@ -2765,9 +2965,28 @@ internal sealed class Annotator
         {
             case DrawTool.Select:
                 var hit = HitTest(p);
+                if ((Keyboard.Modifiers & (ModifierKeys.Shift | ModifierKeys.Control)) != 0)
+                {
+                    // Shift+click (or Ctrl+click) adds a drawing to the selection or takes it off; dragging from empty space adds those it touches.
+                    if (hit == null) { Begin(Drag.Band); return; }
+                    var now = group.Count > 0 ? group.ToList() : selected != null ? new List<Mark> { selected } : new List<Mark>();
+                    if (!now.Remove(hit)) now.Add(hit);
+                    SelectGroup(now);
+                    if (group.Contains(hit)) BeginGroupMove(p);
+                    else if (selected == hit) BeginMove(hit, p);
+                    return;
+                }
+                if (hit != null && group.Contains(hit)) { BeginGroupMove(p); return; }
                 Select(hit);
                 if (hit is TextMark ht && e.ClickCount >= 2) { EditExisting(ht); return; }
                 if (hit != null) BeginMove(hit, p);
+                else Begin(Drag.Band);                  // a drag around drawings selects them all
+                return;
+            case DrawTool.CopyCut:
+                if (HitTest(p, m => m is CutMark { IsCapture: false }) is CutMark pasted) { ClearArea(); Select(pasted); BeginMove(pasted, p); return; }
+                Select(null);
+                ClearArea();
+                Begin(O.CopyShape switch { AreaShape.Ellipse => Drag.AreaEllipse, AreaShape.Freehand => Drag.AreaFree, _ => Drag.AreaRect });
                 return;
             case DrawTool.Text:
             case DrawTool.Bubble:
@@ -2804,7 +3023,7 @@ internal sealed class Annotator
                 Begin(Drag.CropNew);
                 return;
             case DrawTool.Cutout:
-                if (HitTest(p, m => m is CutMark) is CutMark c) { Select(c); BeginMove(c, p); return; }
+                if (HitTest(p, m => m is CutMark { IsCapture: false }) is CutMark c) { Select(c); BeginMove(c, p); return; }
                 Select(null);
                 Begin(O.CutFreehand ? Drag.CutFree : Drag.CutRect);
                 return;
@@ -2837,8 +3056,18 @@ internal sealed class Annotator
         Surface.CaptureMouse();
     }
 
+    void BeginGroupMove(Point p)
+    {
+        groupFrom.Clear();
+        foreach (var m in group) groupFrom.Add((m, m.Offset));
+        downAt = p;
+        moved = false;
+        Begin(Drag.MoveGroup);
+    }
+
     void BeginMove(Mark m, Point p)
     {
+        if (m is CutMark { IsCapture: true } c) RaiseCapture(c);
         dragMark = m;
         dragFrom = m.Offset;
         downAt = p;
@@ -2909,17 +3138,24 @@ internal sealed class Annotator
                 ShowPreview(new Rect(downAt, p));
                 return;
             case Drag.CutFree:
-                if (lasso == null)
-                {
-                    lasso = new Polyline
-                    {
-                        Stroke = Brushes.White, StrokeThickness = 1.5 / Z, StrokeDashArray = new DoubleCollection { 4, 3 },
-                        Fill = new SolidColorBrush(Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF)), StrokeLineJoin = PenLineJoin.Round,
-                    };
-                    lasso.Points.Add(downAt);
-                    overlay.Children.Add(lasso);
-                }
-                if ((p - lasso.Points[^1]).Length * Z >= 2) lasso.Points.Add(p);
+            case Drag.AreaFree:
+                TraceLasso(p);
+                return;
+            case Drag.Band:
+                ShowPreview(new Rect(downAt, p));
+                return;
+            case Drag.MoveGroup:
+                var gd = p - downAt;
+                if (!moved && gd.Length * Z < 3) return;
+                moved = true;
+                foreach (var (gm, from) in groupFrom) gd = Keep(gm, from + gd) - from;     // pixelated areas stay on the picture
+                foreach (var (gm, from) in groupFrom) gm.SetOffset(from + gd);
+                UpdateSelBox();
+                return;
+            case Drag.AreaRect:
+            case Drag.AreaEllipse:
+                var aq = ShapePoints(DrawTool.Rectangle, downAt, p);
+                ShowAreaPreview(new Rect(aq[0], aq[1]), drag == Drag.AreaEllipse);
                 return;
             case Drag.Erase:
                 EraseAt(p);
@@ -2950,6 +3186,7 @@ internal sealed class Annotator
                     // Kept as a step, not as where it ended up, so cropping (which moves everything) can't upset undo.
                     var step = m.Offset - dragFrom;
                     Push(new Op(() => { m.SetOffset(m.Offset - step); m.MoveDone(); }, () => { m.SetOffset(m.Offset + step); m.MoveDone(); }));
+                    if (m is CutMark { IsCapture: true }) CaptureMoved?.Invoke();
                 }
                 else if (!moved && clickedText != null && editing == null) EditExisting(clickedText);
                 clickedText = null;
@@ -2992,9 +3229,46 @@ internal sealed class Annotator
                 MakeCut(Clip(new Rect(downAt, p)), null);
                 break;
             case Drag.CutFree:
-                var pts = lasso?.Points.ToList() ?? new List<Point>();
-                if (lasso != null) { overlay.Children.Remove(lasso); lasso = null; }
-                MakeCut(Rect.Empty, pts);
+                MakeCut(Rect.Empty, EndLasso());
+                break;
+            case Drag.Band:
+                HidePreview();
+                var band = new Rect(downAt, p);
+                if (band.Width * Z < 4 && band.Height * Z < 4) break;
+                var touched = Marks().Where(x => { var b = x.Bounds; return !b.IsEmpty && b.IntersectsWith(band); }).ToList();
+                bool adding = (Keyboard.Modifiers & (ModifierKeys.Shift | ModifierKeys.Control)) != 0;
+                var before = group.Count > 0 ? group.ToList() : selected != null ? new List<Mark> { selected } : new List<Mark>();
+                SelectGroup(adding ? before.Concat(touched) : touched);
+                if (group.Count > 1) Message?.Invoke($"{group.Count} drawings: drag one to move them all", 1.6);
+                break;
+            case Drag.MoveGroup:
+                if (moved && groupFrom.Count > 0)
+                {
+                    var members = groupFrom.Select(x => x.m).ToList();
+                    var step = members[0].Offset - groupFrom[0].from;
+                    foreach (var gm in members) gm.MoveDone();
+                    Push(new Op(() => { foreach (var gm in members) { gm.SetOffset(gm.Offset - step); gm.MoveDone(); } },
+                                () => { foreach (var gm in members) { gm.SetOffset(gm.Offset + step); gm.MoveDone(); } }));
+                    if (members.Any(x => x is CutMark { IsCapture: true })) CaptureMoved?.Invoke();
+                }
+                groupFrom.Clear();
+                break;
+            case Drag.AreaRect:
+            case Drag.AreaEllipse:
+                HidePreview();
+                var eq = ShapePoints(DrawTool.Rectangle, downAt, p);
+                var ar = Snap(Clip(new Rect(eq[0], eq[1])));
+                if (ar.IsEmpty || ar.Width * Z < 4 || ar.Height * Z < 4) break;
+                Geometry? eg = null;
+                if (d == Drag.AreaEllipse)
+                {
+                    eg = new EllipseGeometry(new Rect(0, 0, ar.Width, ar.Height));
+                    eg.Freeze();
+                }
+                SetArea(ar, eg);
+                break;
+            case Drag.AreaFree:
+                if (Outline(EndLasso(),"Draw a loop around the part to copy or cut") is { } loop) SetArea(loop.Item1, loop.Item2);
                 break;
         }
         UpdateSelBox();
@@ -3006,9 +3280,9 @@ internal sealed class Annotator
         DrawTool.Text => HitTest(p, m => m is TextMark { IsBubble: false }) != null ? Cursors.SizeAll : Cursors.IBeam,
         DrawTool.Bubble => HitTest(p, m => m is TextMark { IsBubble: true }) != null ? Cursors.SizeAll : Cursors.Cross,
         DrawTool.Counter => HitTest(p, m => m is CounterMark) != null ? Cursors.SizeAll : Cursors.Cross,
-        DrawTool.Cutout => HitTest(p, m => m is CutMark) != null ? Cursors.SizeAll : Cursors.Cross,
+        DrawTool.Cutout or DrawTool.CopyCut => HitTest(p, m => m is CutMark { IsCapture: false }) != null ? Cursors.SizeAll : Cursors.Cross,
         DrawTool.Crop => cropArea is Rect c && c.Contains(p) ? Cursors.SizeAll : Cursors.Cross,
-        DrawTool.Eraser => HitTest(p) != null ? Cursors.Hand : Cursors.Cross,
+        DrawTool.Eraser => HitTest(p, Erasable) != null ? Cursors.Hand : Cursors.Cross,
         DrawTool.Pen or DrawTool.Highlighter => Cursors.Cross,
         _ => selected?.Hit(p, Tol) == true ? Cursors.SizeAll : Cursors.Cross,
     };
@@ -3042,36 +3316,122 @@ internal sealed class Annotator
         return new[] { a, b };
     }
 
-    void ShowPreview(Rect r)
+    void ShowPreview(Rect r) => ShowOutline(new RectangleGeometry(r), r.Width * Z >= 3 || r.Height * Z >= 3);
+
+    /// <summary>The outline being dragged (from when it is a few pixels big), in a color that shows on the picture there.</summary>
+    void ShowOutline(Geometry g, bool bigEnough = true)
     {
-        if (preview == null)
-        {
-            if (r.Width * Z < 3 && r.Height * Z < 3) return;
-            preview = new Rectangle
-            {
-                Stroke = Brushes.White, StrokeDashArray = new DoubleCollection { 4, 3 },
-                Fill = new SolidColorBrush(Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF)),
-            };
-            overlay.Children.Add(preview);
-        }
-        preview.StrokeThickness = 1.5 / Z;
-        Canvas.SetLeft(preview, r.X);
-        Canvas.SetTop(preview, r.Y);
-        preview.Width = r.Width;
-        preview.Height = r.Height;
+        if (dragInk.Visibility != Visibility.Visible && !bigEnough) return;
+        dragHalo.Data = dragInk.Data = g;
+        dragHalo.StrokeThickness = 3 / Z;
+        dragInk.StrokeThickness = 1.5 / Z;
+        dragHalo.Visibility = dragInk.Visibility = Visibility.Visible;
+        ColorOutline();
+    }
+
+    void ColorOutline()
+    {
+        if (dragInk.Data is not Geometry g) return;
+        bool blue = Reddish(g, default);
+        dragInk.Stroke = blue ? BlueInk : RedInk;
+        dragHalo.Fill = blue ? BlueTint : RedTint;
     }
 
     void HidePreview()
     {
-        if (preview == null) return;
-        overlay.Children.Remove(preview);
-        preview = null;
+        dragHalo.Visibility = dragInk.Visibility = Visibility.Collapsed;
+        dragHalo.Data = dragInk.Data = null;
+        lasso = null;
+    }
+
+    /// <summary>
+    /// Most of the picture under an outline (relative to <paramref name="at"/>) is reddish, so blue shows on it better
+    /// than red. Only the picture is looked at, not the drawings on it; false when there is no picture (the live screen).
+    /// </summary>
+    bool Reddish(Geometry g, Vector at)
+    {
+        var b = Backdrop?.Invoke();
+        double W = Surface.ActualWidth, H = Surface.ActualHeight;
+        if (b == null || W <= 0 || H <= 0) return false;
+        if (!ReferenceEquals(b, thumbOf))
+        {
+            thumbOf = b;
+            thumb = null;
+            try
+            {
+                double k = Math.Min(1, 240.0 / Math.Max(1, Math.Max(b.PixelWidth, b.PixelHeight)));
+                BitmapSource s = k < 1 ? new TransformedBitmap(b, new ScaleTransform(k, k)) : b;
+                s = new FormatConvertedBitmap(s, PixelFormats.Bgra32, null, 0);
+                thumbW = s.PixelWidth;
+                thumbH = s.PixelHeight;
+                var px = new byte[thumbW * thumbH * 4];
+                s.CopyPixels(px, thumbW * 4, 0);
+                thumb = px;
+            }
+            catch (Exception ex) { Log.Write("Outline color: " + ex.Message); }
+        }
+        if (thumb == null) return false;
+        List<Point> samples;
+        try { samples = Along(g, 32); }
+        catch (Exception ex) { Log.Write("Outline color: " + ex.Message); return false; }
+        int n = 0, red = 0, blue = 0;
+        foreach (var along in samples)
+        {
+            var q = along + at;
+            int x = (int)(q.X / W * thumbW), y = (int)(q.Y / H * thumbH);
+            if (x < 0 || y < 0 || x > thumbW || y > thumbH) continue;
+            int o = (Math.Min(y, thumbH - 1) * thumbW + Math.Min(x, thumbW - 1)) * 4;
+            n++;
+            if (Apart(thumb[o + 2], thumb[o + 1], thumb[o], OutlineRed)) red++;
+            if (Apart(thumb[o + 2], thumb[o + 1], thumb[o], OutlineBlue)) blue++;
+        }
+        return n > 0 && blue - red > n / 6;
+    }
+
+    /// <summary>Points evenly along an outline: its start alone while it has no length (a loop just begun).</summary>
+    static List<Point> Along(Geometry g, int count)
+    {
+        var line = new List<Point>();
+        foreach (var f in g.GetFlattenedPathGeometry(0.5, ToleranceType.Absolute).Figures)
+        {
+            line.Add(f.StartPoint);
+            foreach (var s in f.Segments)
+                if (s is PolyLineSegment pl) line.AddRange(pl.Points);
+                else if (s is LineSegment ls) line.Add(ls.Point);
+            if (f.IsClosed) line.Add(f.StartPoint);
+        }
+        double total = 0;
+        for (int i = 1; i < line.Count; i++) total += (line[i] - line[i - 1]).Length;
+        if (total <= 0) return line.Take(1).ToList();
+        var pts = new List<Point>(count);
+        double step = total / count, next = 0, walked = 0;
+        for (int i = 1; i < line.Count && pts.Count < count; i++)
+        {
+            double len = (line[i] - line[i - 1]).Length;
+            while (len > 0 && next <= walked + len && pts.Count < count)
+            {
+                pts.Add(line[i - 1] + (line[i] - line[i - 1]) * ((next - walked) / len));
+                next += step;
+            }
+            walked += len;
+        }
+        return pts;
+    }
+
+    static bool Apart(int r, int g, int b, Color c)
+    {
+        int dr = r - c.R, dg = g - c.G, db = b - c.B;
+        return dr * dr + dg * dg + db * db > 140 * 140;
     }
 
     void EraseAt(Point p)
     {
-        if (HitTest(p) is Mark m) RemoveMark(m);
+        if (HitTest(p, Erasable) is Mark m) RemoveMark(m);
     }
+
+    /// <summary>What the eraser takes: any drawing but a floating capture (Delete or the bin takes that, once selected),
+    /// so erasing a line on a capture leaves the capture.</summary>
+    static bool Erasable(Mark m) => m is not CutMark { IsCapture: true };
 
     void MakePixel(Rect r)
     {
@@ -3107,36 +3467,75 @@ internal sealed class Annotator
         return added.Count;
     }
 
+    /// <summary>
+    /// A freehand loop as the whole pixels around it and the loop relative to their top-left, or null (saying
+    /// <paramref name="tooSmall"/>) when it encloses next to nothing: a line or scribble would make an empty copy.
+    /// </summary>
+    (Rect, Geometry)? Outline(List<Point> outline, string tooSmall)
+    {
+        double size = 0;
+        for (int i = 0; i < outline.Count; i++)
+        {
+            Point a = outline[i], b = outline[(i + 1) % outline.Count];
+            size += a.X * b.Y - b.X * a.Y;
+        }
+        if (outline.Count < 3 || Math.Abs(size) / 2 * Z * Z < 150)
+        {
+            Message?.Invoke(tooSmall, 1.8);
+            return null;
+        }
+        double x0 = outline.Min(q => q.X), y0 = outline.Min(q => q.Y), x1 = outline.Max(q => q.X), y1 = outline.Max(q => q.Y);
+        var r = Clip(new Rect(x0, y0, x1 - x0, y1 - y0));
+        if (r.IsEmpty) return null;
+        var px = PixelRect(r, 1);
+        r = Clip(new Rect(px.X, px.Y, px.Width, px.Height));
+        if (r.IsEmpty) return null;
+        var at = (Vector)r.TopLeft;
+        var g = new StreamGeometry();
+        using (var c = g.Open())
+        {
+            c.BeginFigure(outline[0] - at, true, true);
+            c.PolyLineTo(outline.Skip(1).Select(q => q - at).ToList(), true, true);
+        }
+        g.Freeze();
+        return (r, g);
+    }
+
+    void TraceLasso(Point p)
+    {
+        if (lasso == null)
+        {
+            var seg = new PolyLineSegment();
+            var figure = new PathFigure { StartPoint = downAt, IsClosed = false, IsFilled = true };
+            figure.Segments.Add(seg);
+            var g = new PathGeometry();
+            g.Figures.Add(figure);
+            ShowOutline(g);
+            lasso = seg;
+        }
+        var last = lasso.Points.Count > 0 ? lasso.Points[^1] : downAt;
+        if ((p - last).Length * Z < 2) return;
+        lasso.Points.Add(p);
+        if (lasso.Points.Count % 8 == 0) ColorOutline();
+    }
+
+    /// <summary>The loop just drawn around a part (empty when there was none), and its outline goes.</summary>
+    List<Point> EndLasso()
+    {
+        var pts = lasso == null ? new List<Point>() : new List<Point> { downAt };
+        if (lasso != null) pts.AddRange(lasso.Points);
+        HidePreview();
+        return pts;
+    }
+
     void MakeCut(Rect r, List<Point>? outline)
     {
         if (Crop == null) return;
         Geometry? shape = null;
         if (outline != null)
         {
-            // A line or scribble that encloses (almost) nothing would make an empty copy.
-            double area = 0;
-            for (int i = 0; i < outline.Count; i++)
-            {
-                Point a = outline[i], b = outline[(i + 1) % outline.Count];
-                area += a.X * b.Y - b.X * a.Y;
-            }
-            if (outline.Count < 3 || Math.Abs(area) / 2 * Z * Z < 150)
-            {
-                Message?.Invoke("Draw a loop around the part you want to copy", 1.8);
-                return;
-            }
-            double x0 = outline.Min(q => q.X), y0 = outline.Min(q => q.Y), x1 = outline.Max(q => q.X), y1 = outline.Max(q => q.Y);
-            r = Clip(new Rect(x0, y0, x1 - x0, y1 - y0));
-            if (r.IsEmpty) return;
-            var at = (Vector)r.TopLeft;
-            var g = new StreamGeometry();
-            using (var c = g.Open())
-            {
-                c.BeginFigure(outline[0] - at, true, true);
-                c.PolyLineTo(outline.Skip(1).Select(q => q - at).ToList(), true, true);
-            }
-            g.Freeze();
-            shape = g;
+            if (Outline(outline, "Draw a loop around the part you want to copy") is not { } loop) return;
+            (r, shape) = loop;
         }
         if (r.IsEmpty || r.Width * Z < 4 || r.Height * Z < 4) return;
         var src = Crop(r);
@@ -3146,6 +3545,229 @@ internal sealed class Annotator
         Record(cm);
         Select(cm);
         Message?.Invoke("Copied: drag the copy where you want it", 1.8);
+    }
+
+    // ------------------------------------------------------------------ copy & cut, paste, and pictures dropped in
+
+    void ShowAreaPreview(Rect r, bool ellipse) =>
+        ShowOutline(ellipse ? new EllipseGeometry(r) : new RectangleGeometry(r), r.Width * Z >= 3 || r.Height * Z >= 3);
+
+    void SetArea(Rect r, Geometry? shape)
+    {
+        area = r;
+        areaShape = shape;
+        areaCut = false;
+        BuildAreaBar();
+        UpdateArea();
+        RefreshUi();
+    }
+
+    void ClearArea()
+    {
+        if (area == null && areaBar == null) return;
+        area = null;
+        areaShape = null;
+        areaCut = false;
+        UpdateArea();
+    }
+
+    /// <summary>The selected part's outline, and its bar beside it.</summary>
+    void UpdateArea()
+    {
+        if (area is not Rect r)
+        {
+            areaOuter.Visibility = areaInner.Visibility = Visibility.Collapsed;
+            if (areaBar != null) { chrome.Children.Remove(areaBar); areaBar = null; }
+            return;
+        }
+        double z = Z;
+        Geometry g = areaShape ?? new RectangleGeometry(new Rect(0, 0, r.Width, r.Height));
+        areaInner.Stroke = Reddish(g, (Vector)r.TopLeft) ? BlueInk : RedInk;
+        foreach (var (path, w) in new[] { (areaOuter, 3.0), (areaInner, 1.5) })
+        {
+            path.Data = g;
+            path.StrokeThickness = w / z;
+            Canvas.SetLeft(path, r.X);
+            Canvas.SetTop(path, r.Y);
+            path.Visibility = Visibility.Visible;
+        }
+        PlaceAreaBar();
+    }
+
+    /// <summary>The bar beside the selected part: Copy and Cut, then Paste once something was copied or cut.</summary>
+    void BuildAreaBar()
+    {
+        if (areaBar != null) chrome.Children.Remove(areaBar);
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        Border Button(string icon, string text, string tip, Action a)
+        {
+            var path = new Path
+            {
+                Data = Geometry.Parse(icon), Stroke = Brushes.White, StrokeThickness = 1.5, Width = 16, Height = 16, VerticalAlignment = VerticalAlignment.Center,
+                StrokeLineJoin = PenLineJoin.Round, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
+            };
+            var label = Kit.Label(text, 13);
+            label.Margin = new Thickness(6, 0, 2, 0);
+            var b = Kit.Button(Kit.Row(path, label), tip, a);
+            b.Padding = new Thickness(8, 0, 8, 0);
+            return b;
+        }
+        if (!areaCut)
+        {
+            row.Children.Add(Button(Icons.Copy, "Copy", "Copy this part, with your drawing on it, to the clipboard (Ctrl+C)", () => CopyArea()));
+            row.Children.Add(Button(Icons.Scissors, "Cut", "Cut it out: it goes on the clipboard and the picture is white there (Ctrl+X; Ctrl+Z undoes it)", () => CutArea()));
+        }
+        if (piece != null)
+            row.Children.Add(Button(Icons.Paste, "Paste", "Put the part copied or cut back on the picture, as a piece you can drag anywhere (Ctrl+V)", () => Paste()));
+        row.Children.Add(Kit.Separator());
+        row.Children.Add(Kit.IconButton(Icons.Close, "Let go of this part (Esc)", () => { ClearArea(); RefreshUi(); }));
+        areaBar = Kit.Bar(row, HorizontalAlignment.Left, VerticalAlignment.Top);
+        areaBar.Padding = new Thickness(4, 3, 4, 3);
+        chrome.Children.Add(areaBar);
+    }
+
+    /// <summary>Above the part, or below it when there's no room above, at the same size on screen at any zoom.</summary>
+    void PlaceAreaBar()
+    {
+        if (areaBar == null || area is not Rect r) return;
+        double z = Z;
+        areaBar.LayoutTransform = new ScaleTransform(1 / z, 1 / z);
+        areaBar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        double bw = areaBar.DesiredSize.Width, bh = areaBar.DesiredSize.Height, gap = 8 / z;
+        double W = Surface.ActualWidth, H = Surface.ActualHeight;
+        double y = r.Top - bh - gap >= 0 ? r.Top - bh - gap : r.Bottom + gap + bh <= H ? r.Bottom + gap : Math.Max(0, r.Top + gap);
+        Canvas.SetLeft(areaBar, Math.Clamp(r.Left, 0, Math.Max(0, W - bw)));
+        Canvas.SetTop(areaBar, y);
+    }
+
+    /// <summary>Copy (Ctrl+C): the selected part, with the drawings on it, goes on the clipboard. False when no part is selected.</summary>
+    public bool CopyArea()
+    {
+        if (area is not Rect r || Snapshot == null) return false;
+        if (areaCut) { Message?.Invoke("That part is cut out already: Paste puts it back", 1.8); return true; }
+        var pic = Snapshot(r, areaShape);
+        if (pic == null) return true;
+        bool ok = Output.CopyPicture(pic);
+        piece = new Piece { Picture = pic, At = r, Shape = areaShape, Clipboard = ok ? GetClipboardSequenceNumber() : 0 };
+        BuildAreaBar();
+        UpdateArea();
+        Message?.Invoke(ok ? "Copied: paste it in another app, or Paste here for a copy you can move" : "The clipboard is busy, but Paste here still works", 2.2);
+        return true;
+    }
+
+    /// <summary>
+    /// Cut (Ctrl+X): the selected part goes on the clipboard and the picture is white there; drawings wholly inside it
+    /// go too (they are in the part). With <paramref name="toClipboard"/> false (Delete) it is only made white.
+    /// One Undo brings it all back. False when no part is selected.
+    /// </summary>
+    public bool CutArea(bool toClipboard = true)
+    {
+        if (area is not Rect r || Snapshot == null || ClearPicture == null) return false;
+        if (areaCut) return true;
+        var shape = areaShape;
+        var pic = toClipboard ? Snapshot(r, shape) : null;
+        if (toClipboard && pic == null) return true;
+        bool floated = Captures().Count > 0;
+        if (ClearPicture(r, shape) is not { } cleared) return true;      // (floating captures become part of the picture first)
+        var (undoPicture, redoPicture) = cleared;
+        var inside = new List<(Mark m, int i)>();
+        for (int i = 0; i < layer.Children.Count; i++)
+            if (layer.Children[i] is FrameworkElement { Tag: Mark m } && m is not CutMark { IsCapture: true } && Inside(m, r, shape)) inside.Add((m, i));
+        foreach (var (m, _) in inside) Detach(m);
+        Push(new Op(() => { undoPicture(); foreach (var (m, i) in inside) Attach(m, i); }, () => { redoPicture(); foreach (var (m, _) in inside) Detach(m); }));
+        if (pic != null)
+        {
+            bool ok = Output.CopyPicture(pic);
+            piece = new Piece { Picture = pic, At = r, Shape = shape, WasCut = true, Clipboard = ok ? GetClipboardSequenceNumber() : 0 };
+        }
+        areaCut = true;
+        BuildAreaBar();
+        UpdateArea();
+        RefreshUi();
+        Message?.Invoke((pic != null ? "Cut out (Ctrl+Z undoes it). Paste puts it back as a piece you can drag anywhere." : "Made white (Ctrl+Z undoes it)") +
+                        (floated && Captures().Count == 0 ? "  The captures are part of the picture now (Ctrl+Z twice floats them again)." : ""), floated ? 3.6 : 2.6);
+        return true;
+    }
+
+    /// <summary>A drawing wholly inside an area (and its outline, relative to the area's top-left).</summary>
+    static bool Inside(Mark m, Rect r, Geometry? shape)
+    {
+        var b = m.Bounds;
+        if (b.IsEmpty || !r.Contains(b)) return false;
+        if (shape == null) return true;
+        var at = (Vector)r.TopLeft;
+        return new[] { b.TopLeft, b.TopRight, b.BottomLeft, b.BottomRight }.All(q => shape.FillContains(q - at));
+    }
+
+    /// <summary>
+    /// Paste (Ctrl+V): the part Copy &amp; Cut copied or cut last (a cut part where it was, a copy a little aside), or a
+    /// picture copied in another app (in the middle of what shows), as a piece to drag where it goes. False when there
+    /// is nothing to paste.
+    /// </summary>
+    public bool Paste()
+    {
+        EndEdit();
+        ClearCrop();
+        if (piece is Piece pc && (pc.Clipboard == 0 || pc.Clipboard == GetClipboardSequenceNumber()))
+        {
+            var at = pc.At;
+            int steps = pc.Pasted + (pc.WasCut ? 0 : 1);
+            double d = 16 / Z * steps;
+            at.X = Math.Max(0, Math.Min(at.X + d, Surface.ActualWidth - at.Width));
+            at.Y = Math.Max(0, Math.Min(at.Y + d, Surface.ActualHeight - at.Height));
+            pc.Pasted++;
+            ClearArea();
+            PlacePiece(pc.Picture, at, pc.Shape);
+            Message?.Invoke("Pasted: drag it where you want it. Border and Shadow are in the row above.", 2.2);
+            return true;
+        }
+        var pics = Joiner.FromClipboard();
+        if (pics.Count == 0) return false;
+        var c = ViewCenter?.Invoke() ?? new Point(Surface.ActualWidth / 2, Surface.ActualHeight / 2);
+        foreach (var pic in pics)
+        {
+            AddPicture(pic, c);
+            c.Offset(20 / Z, 20 / Z);
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// A picture added on top (dropped in, or pasted from another app): centered at <paramref name="center"/>, made
+    /// smaller if it is bigger than most of the picture, as a piece to move, resize, give a border or a shadow.
+    /// </summary>
+    public void AddPicture(BitmapSource pic, Point center)
+    {
+        EndEdit();
+        ClearCrop();
+        ClearArea();
+        double W = Math.Max(1, Surface.ActualWidth), H = Math.Max(1, Surface.ActualHeight);
+        double k = Math.Min(1, Math.Min(W * 0.8 / pic.PixelWidth, H * 0.8 / pic.PixelHeight));
+        double w = Math.Max(1, pic.PixelWidth * k), h = Math.Max(1, pic.PixelHeight * k);
+        var r = new Rect(Math.Clamp(center.X - w / 2, 0, Math.Max(0, W - w)), Math.Clamp(center.Y - h / 2, 0, Math.Max(0, H - h)), w, h);
+        PlacePiece(pic, r, null);
+        Message?.Invoke((k < 1 ? $"Added at {k * 100:0}% to fit. " : "Added. ") + "Drag it where you want it, or its corners to resize it.", 2.4);
+    }
+
+    void PlacePiece(BitmapSource pic, Rect r, Geometry? shape)
+    {
+        var cm = new CutMark(r, pic, shape, NewLook(DrawTool.Cutout));
+        layer.Children.Add(cm.Visual);
+        Record(cm);
+        if (Tool is not (DrawTool.Select or DrawTool.Cutout or DrawTool.CopyCut)) SetTool(DrawTool.Select, false);
+        Select(cm);
+    }
+
+    /// <summary>Hides the selection frames and the bar while the host makes a picture of the drawings.</summary>
+    public IDisposable Quiet()
+    {
+        overlay.Visibility = chrome.Visibility = Visibility.Hidden;
+        return new Restore(() => overlay.Visibility = chrome.Visibility = Visibility.Visible);
+    }
+
+    sealed class Restore(Action done) : IDisposable
+    {
+        public void Dispose() => done();
     }
 
     // ------------------------------------------------------------------ text
@@ -3274,7 +3896,8 @@ internal sealed class Annotator
         ClosePopup();
         EndEdit();
         ClearCrop();
-        if (selected != null) Select(null);
+        ClearArea();
+        if (selected != null || group.Count > 0) Select(null);
     }
 
     /// <summary>The last change made (null: none); hosts compare it to tell whether there is anything unsaved.</summary>
@@ -3311,6 +3934,7 @@ internal sealed class Annotator
     void Detach(Mark m)
     {
         if (selected == m) selected = null;
+        group.Remove(m);
         layer.Children.Remove(m.Visual);
     }
 
@@ -3345,6 +3969,87 @@ internal sealed class Annotator
         Refresh();
     }
 
+    // ------------------------------------------------------------------ floating captures (the editor's Add capture)
+
+    /// <summary>The captures laid out on the canvas, the bottom one first.</summary>
+    public List<CutMark> Captures() => Marks().OfType<CutMark>().Where(c => c.IsCapture).ToList();
+
+    /// <summary>A capture as a picture of its own at <paramref name="at"/>, not on the canvas yet (see <see cref="AddCapture"/>).</summary>
+    public CutMark NewCapture(BitmapSource pic, Rect at)
+    {
+        var look = NewLook(DrawTool.Cutout);
+        look.Border = look.Shadow = false;
+        return new CutMark(at, pic, null, look) { IsCapture = true };
+    }
+
+    /// <summary>
+    /// Puts a capture on the canvas, at <paramref name="index"/> in the drawing order or over the other captures (always
+    /// under the drawings). No undo step: the host makes one.
+    /// </summary>
+    public void AddCapture(CutMark c, int index = -1)
+    {
+        if (layer.Children.Contains(c.Visual)) return;
+        int top = Marks().Count(x => x is CutMark { IsCapture: true });
+        layer.Children.Insert(index >= 0 ? Math.Min(index, layer.Children.Count) : top, c.Visual);
+        c.MoveDone();
+        UpdateSelBox();
+    }
+
+    /// <summary>Takes a capture off the canvas and says where it was in the drawing order. No undo step.</summary>
+    public int RemoveCapture(CutMark c)
+    {
+        int i = layer.Children.IndexOf(c.Visual);
+        if (i >= 0) Detach(c);
+        UpdateSelBox();
+        return i;
+    }
+
+    /// <summary>Redraws the pixelated areas (what is under them changed: a capture moved).</summary>
+    public void RefreshPixels()
+    {
+        foreach (var m in Marks()) if (m is PixelMark) m.MoveDone();
+    }
+
+    /// <summary>Selects a drawing (a capture just added, say).</summary>
+    public void SelectOnly(Mark m) => Select(m);
+
+    /// <summary>The selected drawing (one only), to select again after the host changed the canvas.</summary>
+    public Mark? SelectedMark => group.Count > 0 ? null : selected;
+
+    /// <summary>The capture pressed comes over the other captures (still under the drawings).</summary>
+    void RaiseCapture(CutMark c)
+    {
+        int top = Marks().Count(x => x is CutMark { IsCapture: true }) - 1;
+        int i = layer.Children.IndexOf(c.Visual);
+        if (i < 0 || i >= top) return;
+        layer.Children.RemoveAt(i);
+        layer.Children.Insert(top, c.Visual);
+    }
+
+    /// <summary>Where everything on the canvas is: the captures (and their shadows) and the drawings.</summary>
+    public Rect ContentBounds()
+    {
+        var box = Rect.Empty;
+        foreach (var m in Marks())
+        {
+            var b = m.Bounds;
+            if (b.IsEmpty) continue;
+            if (m is CutMark { Look.Shadow: true }) b.Inflate(18 * m.Look.Unit, 18 * m.Look.Unit);
+            box.Union(b);
+        }
+        return box;
+    }
+
+    /// <summary>Hides everything but the captures (the selection, the bar, the drawings) while the host makes a picture of them.</summary>
+    public IDisposable OnlyCaptures()
+    {
+        var hidden = new List<UIElement> { overlay, chrome };
+        foreach (var m in Marks()) if (m is not CutMark { IsCapture: true }) hidden.Add(m.Visual);
+        var was = hidden.Select(h => h.Visibility).ToList();
+        foreach (var h in hidden) h.Visibility = Visibility.Hidden;
+        return new Restore(() => { for (int i = 0; i < hidden.Count; i++) hidden[i].Visibility = was[i]; });
+    }
+
     /// <summary>Takes every drawing off (the host flattened them into the picture); <see cref="PutBack"/> undoes it.</summary>
     public IReadOnlyList<Mark> TakeAll()
     {
@@ -3377,6 +4082,7 @@ internal sealed class Annotator
         ClosePopup();
         EndEdit();
         ClearCrop();
+        ClearArea();
         if (undo.Count == 0) return;
         var op = undo.Pop();
         op.Undo();
@@ -3391,6 +4097,7 @@ internal sealed class Annotator
         ClosePopup();
         EndEdit();
         ClearCrop();
+        ClearArea();
         if (redo.Count == 0) return;
         var op = redo.Pop();
         op.Redo();
@@ -3405,6 +4112,7 @@ internal sealed class Annotator
         ClosePopup();
         EndEdit();
         selected = null;
+        group.Clear();
         if (!HasDrawings) { RefreshUi(); return; }
         var all = layer.Children.OfType<FrameworkElement>().Select(v => v.Tag).OfType<Mark>().ToList();
         layer.Children.Clear();

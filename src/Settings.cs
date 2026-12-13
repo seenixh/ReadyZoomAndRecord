@@ -13,11 +13,17 @@ internal enum ColorFilter { None, Inverted, Grayscale }
 internal enum WheelModifier { CtrlAlt, CtrlShift, Ctrl, Off }
 internal enum Renderer { Gpu, Cpu }
 internal enum GpuChoice { Auto, PowerSaving, HighPerformance }
-internal enum DrawTool { Pen, Highlighter, Line, Arrow, Rectangle, Ellipse, Text, Pixelate, Eraser, Select, Cutout, Counter, Bubble, Crop, Emoji }
+internal enum DrawTool { Pen, Highlighter, Line, Arrow, Rectangle, Ellipse, Text, Pixelate, Eraser, Select, Cutout, Counter, Bubble, Crop, Emoji, CopyCut }
+/// <summary>The outline Copy & Cut selects with.</summary>
+internal enum AreaShape { Rectangle, Ellipse, Freehand }
 internal enum ImageFormat { Png, Jpeg, Bmp, Tiff, Gif }
 internal enum AfterCapture { ShowMenu, Save, Copy, SaveAndCopy, Edit }
 internal enum WindowCapture { Auto, Screen, WindowOnly }
 internal enum SubFolders { None, Day, Month, Year }
+/// <summary>How captures added on the save menu are put together (Auto: rows that come out closest to square).</summary>
+internal enum JoinLayout { SideBySide, Stacked, Auto, Floating }
+internal enum JoinGap { None, Thin, Wide }
+internal enum JoinBackground { White, Dark, Transparent }
 internal enum PrintTurn { Page, Picture, None }      // settings version 5 only
 internal enum PrintPage { Auto, Portrait, Landscape }
 internal enum PrintColors { Full, [JsonStringEnumMemberName("Grey")] Gray, BlackWhite }   // saved names stay as they were
@@ -48,6 +54,7 @@ internal sealed class DrawOptions
     public bool CutFreehand { get; set; }
     public bool CutBorder { get; set; } = true;
     public bool CutShadow { get; set; } = true;
+    public AreaShape CopyShape { get; set; } = AreaShape.Rectangle;   // Copy & Cut's selection
     public List<string> CustomColors { get; set; } = new();
     public List<string> HiddenColors { get; set; } = new();   // standard colors taken off the bar ("#RRGGBB")
     public string Emoji { get; set; } = "😀";                 // the emoji tool's emoji
@@ -140,6 +147,12 @@ internal sealed class AppSettings
     public bool CaptureMagnifier { get; set; } = true;
     public bool CaptureSound { get; set; } = false;          // a camera click when a picture is taken
     public bool HideDesktopIcons { get; set; } = false;      // desktop icons hidden while capturing and recording
+    // Captures joined with Add capture (the save menu's Layout menu has the same choices)
+    public JoinLayout JoinLayout { get; set; } = JoinLayout.SideBySide;
+    public bool JoinSameSize { get; set; } = false;           // the same height as the first (the same width when stacked)
+    public JoinGap JoinGap { get; set; } = JoinGap.Thin;
+    public JoinBackground JoinBackground { get; set; } = JoinBackground.White;
+    public bool JoinNumbers { get; set; } = false;            // 1, 2, 3 in the corner of each capture
     public bool ShowNotifications { get; set; } = true;      // "Saved" and "Copied" messages (problems always show)
     public bool WindowShortcutActive { get; set; } = false;  // the window shortcut takes the active window instead of asking for a click
     public WindowCapture WindowCapture { get; set; } = WindowCapture.Auto;
@@ -235,6 +248,7 @@ internal sealed class AppSettings
     public string HotkeyWebPage { get; set; } = "";
     public string HotkeyRecordWindow { get; set; } = "";
     public string HotkeyRecordScreen { get; set; } = "";
+    public string HotkeyAddCapture { get; set; } = "";        // add another capture to the open save menu or editor; while adding, back
 
     // ---- Graphics ----
     public Renderer Renderer { get; set; } = Renderer.Gpu;
@@ -350,7 +364,7 @@ internal sealed class AppSettings
         HotkeyStill ??= ""; HotkeyLive ??= ""; HotkeyLens ??= ""; HotkeyZoomIn ??= ""; HotkeyZoomOut ??= "";
         HotkeyRegion ??= ""; HotkeyFullScreen ??= ""; HotkeyWindow ??= ""; HotkeyScroll ??= ""; HotkeyRecord ??= "";
         HotkeyDraw ??= ""; HotkeyCaptureMenu ??= ""; HotkeyLastRegion ??= ""; HotkeyWindowList ??= ""; HotkeyWebPage ??= "";
-        HotkeyRecordWindow ??= ""; HotkeyRecordScreen ??= "";
+        HotkeyRecordWindow ??= ""; HotkeyRecordScreen ??= ""; HotkeyAddCapture ??= "";
     }
 
     static bool SamePath(string? a, string b)

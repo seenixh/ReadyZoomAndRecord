@@ -92,6 +92,7 @@ internal sealed class StillZoomWindow : Window
             DrawingStarted = () => { if (!panLocked) LockPan(true); },
             Pixelate = (r, block) => Annotator.PixelatedCopy(cap.Bitmap, Annotator.PixelRect(r, PxPerDip), block),
             Crop = r => Annotator.Cut(cap.Bitmap, Annotator.PixelRect(r, PxPerDip)),
+            Backdrop = () => cap.Bitmap,
         };
 
         image.Source = cap.Bitmap;

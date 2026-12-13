@@ -175,6 +175,42 @@ internal sealed class TrayMenu : Window
         head.Children.Add(brand);
         p.Children.Add(head);
 
+        // Waiting for another capture (Add capture): the way back, and a reminder that a capture taken here joins it.
+        if (app.AddingCount is int waiting)
+        {
+            var label = new StackPanel { Orientation = Orientation.Horizontal };
+            label.Children.Add(new TextBlock { Text = "\uE72B", FontFamily = Kit.Glyphs, FontSize = 14, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+            label.Children.Add(new TextBlock { Text = $"Back to the capture ({waiting} so far)", FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
+            var back = new Button
+            {
+                Content = label, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left,
+                Padding = new Thickness(12, 7, 12, 7), Margin = new Thickness(0, 8, 0, 0),
+                ToolTip = "Return to it without adding another. A capture taken below is added to it.",
+            };
+            if (TryFindResource("AccentButtonStyle") is Style st) back.Style = st;
+            back.Click += (_, _) => Do(app.CancelAddCapture);
+            back.Loaded += (_, _) => back.Focus();
+            p.Children.Add(back);
+        }
+
+        // Waiting for another recording (Add recording): the way back, and a reminder that a recording started here joins it.
+        if (app.AddingRecordings is int recs && !app.IsRecording)
+        {
+            var label = new StackPanel { Orientation = Orientation.Horizontal };
+            label.Children.Add(new TextBlock { Text = "\uE72B", FontFamily = Kit.Glyphs, FontSize = 14, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+            label.Children.Add(new TextBlock { Text = $"Back to the recording ({recs} so far)", FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
+            var back = new Button
+            {
+                Content = label, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left,
+                Padding = new Thickness(12, 7, 12, 7), Margin = new Thickness(0, 8, 0, 0),
+                ToolTip = "Return to it without adding another. A recording started below is added to it.",
+            };
+            if (TryFindResource("AccentButtonStyle") is Style st) back.Style = st;
+            back.Click += (_, _) => Do(app.CancelAddRecording);
+            back.Loaded += (_, _) => back.Focus();
+            p.Children.Add(back);
+        }
+
         // ---- capture
         var capHead = new DockPanel();
         var delay = new ComboBox { Width = 112, Margin = new Thickness(0, 6, 4, 0), ToolTip = "Wait before capturing (to open a menu first)" };

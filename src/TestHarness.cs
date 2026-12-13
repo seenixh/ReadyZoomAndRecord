@@ -26,6 +26,9 @@ internal static class TestHarness
                 "--test-ocr" => Ocr(args),
                 "--test-private" => Private(args),
                 "--test-join" => Join(args),
+                "--test-joinmany" => JoinMany(args),
+                "--test-frame" => FrameAt(args),
+                "--test-edits" => Edits(args),
                 "--test-mic" => Mic(args),
                 "--test-icons" => DesktopIconsTest(args),
                 "--test-scroll" => Scroll(args),
@@ -207,6 +210,71 @@ internal static class TestHarness
         System.Threading.Tasks.Task.Run(() => VideoJoin.RunAsync(Path.GetFullPath(args[1]), Path.GetFullPath(args[2]), parts, null)).GetAwaiter().GetResult();
         using var r = new MfReader(args[2]);
         Write(args[2], $"ok {r.Duration.TotalSeconds:0.000} s, {new FileInfo(args[2]).Length} bytes, {sw.ElapsedMilliseconds} ms");
+        return 0;
+    }
+
+    // --test-edits in.mp4 out.mp4 [start end] : makes the video again with a text, an arrow, a box, a blur and a zoom
+    // (text and arrow 0.2–1.6 s, box 0.4–2 s, blur all along, zoom 0.8–2.4 s on the top-left quarter)
+    static int Edits(string[] args)
+    {
+        string src = Path.GetFullPath(args[1]), dst = Path.GetFullPath(args[2]);
+        double start = args.Length > 4 ? D(args[3]) : 0;
+        int w, h; TimeSpan len;
+        using (var r = new MfReader(src)) { w = r.Width; h = r.Height; len = r.Duration; }
+        double end = args.Length > 4 ? D(args[4]) : len.TotalSeconds;
+        var red = Annotator.Palette[0];
+        var edits = new System.Collections.Generic.List<VideoEdit>
+        {
+            new() { Kind = EditKind.Text, A = 0.2, B = 1.6, P = new System.Windows.Point(w * 0.1, h * 0.1), Text = "Click here", Color = red, Size = EditPaint.DefaultTextSize(h) },
+            new() { Kind = EditKind.Arrow, A = 0.2, B = 1.6, P = new System.Windows.Point(w * 0.2, h * 0.3), Q = new System.Windows.Point(w * 0.35, h * 0.45), Color = Annotator.Palette[2] },
+            new() { Kind = EditKind.Box, A = 0.4, B = 2.0, P = new System.Windows.Point(w * 0.5, h * 0.5), Q = new System.Windows.Point(w * 0.8, h * 0.7), Color = Annotator.Palette[4] },
+            new() { Kind = EditKind.Blur, A = 0, B = 1e6, P = new System.Windows.Point(w * 0.55, h * 0.1), Q = new System.Windows.Point(w * 0.9, h * 0.3) },
+            new() { Kind = EditKind.Zoom, A = 0.8, B = 2.4, P = new System.Windows.Point(0, 0), Q = new System.Windows.Point(w / 2.0, h / 2.0) },
+        };
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var task = VideoEditRender.RunAsync(src, TimeSpan.FromSeconds(start), TimeSpan.FromSeconds(end), 60, Recorder.Bitrate(w, h, 60, RecordQuality.High), edits, dst, null);
+        // The drawing happened on this thread; the frames are made on another: wait while letting this one run.
+        var frame = new System.Windows.Threading.DispatcherFrame();
+        task.ContinueWith(_ => frame.Continue = false);
+        System.Windows.Threading.Dispatcher.PushFrame(frame);
+        task.GetAwaiter().GetResult();
+        using var o = new MfReader(dst);
+        bool sound;
+        using (var a = new MfAudioReader(dst)) sound = a.HasAudio;
+        Write(dst, $"ok {o.Width}x{o.Height} {o.Duration.TotalSeconds:0.000} s, sound {sound}, {new FileInfo(dst).Length / 1024} KB, {sw.Elapsed.TotalSeconds:0.00} s");
+        return 0;
+    }
+
+    // --test-frame in.mp4 seconds out.png : saves the first frame at or after the time as a picture
+    static int FrameAt(string[] args)
+    {
+        using var r = new MfReader(args[1]);
+        var want = TimeSpan.FromSeconds(double.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture));
+        r.Seek(want);             // lands on the key frame before it: read on from there
+        TimeSpan t;
+        do { if (!r.Next(out t)) { Write(args[3], "no frame"); return 1; } } while (t < want - TimeSpan.FromMilliseconds(5));
+        var px = new uint[r.Width * r.Height];
+        r.Frame(px);
+        var bmp = System.Windows.Media.Imaging.BitmapSource.Create(r.Width, r.Height, 96, 96, System.Windows.Media.PixelFormats.Bgr32, null, px, r.Width * 4);
+        var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
+        enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bmp));
+        using (var f = File.Create(args[3])) enc.Save(f);
+        Write(args[3], $"ok {r.Width}x{r.Height} at {t.TotalSeconds:0.000} s of {r.Duration.TotalSeconds:0.000} s");
+        return 0;
+    }
+
+    // --test-joinmany out.mp4 in1.mp4 a1 b1 [in2.mp4 a2 b2 ...] : keeps [a1,b1] of in1, then [a2,b2] of in2, … joined into out.mp4
+    static int JoinMany(string[] args)
+    {
+        var parts = new System.Collections.Generic.List<(string, TimeSpan, TimeSpan)>();
+        for (int i = 2; i + 2 < args.Length; i += 3)
+            parts.Add((Path.GetFullPath(args[i]),
+                       TimeSpan.FromSeconds(double.Parse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture)),
+                       TimeSpan.FromSeconds(double.Parse(args[i + 2], System.Globalization.CultureInfo.InvariantCulture))));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        System.Threading.Tasks.Task.Run(() => VideoJoin.RunAsync(parts, Path.GetFullPath(args[1]), null)).GetAwaiter().GetResult();
+        using var r = new MfReader(args[1]);
+        Write(args[1], $"ok {r.Width}x{r.Height} {r.Duration.TotalSeconds:0.000} s, {new FileInfo(args[1]).Length} bytes, {sw.ElapsedMilliseconds} ms");
         return 0;
     }
 
@@ -466,9 +534,12 @@ internal static class TestHarness
         string path = args[2];
         string kind = args.Length > 3 ? args[3] : "screen";
         var mon = Monitors.FromPoint(new POINT(1, 1));
+        // region:WxH records a W × H area instead of 1280 × 720
+        int rw = 1280, rh = 720;
+        if (kind.StartsWith("region:")) { var wh = kind[7..].Split('x'); rw = int.Parse(wh[0]); rh = int.Parse(wh[1]); kind = "region"; }
         RecordTarget target = kind switch
         {
-            "region" => new RecordTarget { Kind = RecordKind.Region, Monitor = mon, Region = new RECT(mon.Bounds.Left + 101, mon.Bounds.Top + 101, mon.Bounds.Left + 1381, mon.Bounds.Top + 821) },
+            "region" => new RecordTarget { Kind = RecordKind.Region, Monitor = mon, Region = new RECT(mon.Bounds.Left + 101, mon.Bounds.Top + 101, mon.Bounds.Left + 101 + rw, mon.Bounds.Top + 101 + rh) },
             "window" => new RecordTarget { Kind = RecordKind.Window, Monitor = mon, Window = GetForegroundWindow() },
             _ => new RecordTarget { Kind = RecordKind.Screen, Monitor = mon },
         };

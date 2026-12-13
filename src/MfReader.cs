@@ -169,7 +169,7 @@ internal sealed unsafe class MfReader : IDisposable
                 }
                 try
                 {
-                    if (nv12) FromNv12(scan0, pitch, dest);
+                    if (nv12) FromNv12(scan0, pitch, PlaneRows(buffer, pitch), dest);
                     else
                         fixed (uint* d = dest)
                             for (int y = 0; y < Height; y++)
@@ -190,14 +190,26 @@ internal sealed unsafe class MfReader : IDisposable
         finally { Marshal.Release(buffer); }
     }
 
-    void FromNv12(byte* y0, int pitch, uint[] dest)
+    /// <summary>
+    /// How many rows the NV12 brightness plane has in this buffer: the frame height, or more when the decoder pads it to
+    /// whole 16-pixel blocks without saying so (800 × 1000 comes as 1008 rows). The color plane starts after them.
+    /// </summary>
+    int PlaneRows(IntPtr buffer, int pitch)
+    {
+        uint len;
+        if (pitch <= 0 || ((delegate* unmanaged[Stdcall]<IntPtr, uint*, int>)V(buffer, 5))(buffer, &len) < 0) return bufH;      // GetCurrentLength
+        long rows = (long)len * 2 / 3 / pitch;
+        return rows > bufH && rows <= bufH + 64 ? (int)rows : bufH;
+    }
+
+    void FromNv12(byte* y0, int pitch, int planeRows, uint[] dest)
     {
         // Fixed-point YCbCr → RGB (×1024), for the stream's matrix and range.
         int ky = fullRange ? 1024 : 1192, yOff = fullRange ? 0 : 16;
         int crR, cbG, crG, cbB;
         if (bt709) { crR = fullRange ? 1613 : 1836; cbG = fullRange ? 192 : 218; crG = fullRange ? 479 : 546; cbB = fullRange ? 1900 : 2163; }
         else { crR = fullRange ? 1436 : 1634; cbG = fullRange ? 352 : 401; crG = fullRange ? 731 : 832; cbB = fullRange ? 1815 : 2066; }
-        byte* uv0 = y0 + (long)pitch * bufH;
+        byte* uv0 = y0 + (long)pitch * planeRows;
         int w = Width, h = Height, ox = offX, oy = offY;
         fixed (uint* dp = dest)
         {

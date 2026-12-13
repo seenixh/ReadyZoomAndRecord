@@ -82,6 +82,13 @@ internal sealed class Recorder
         return Path.Combine(dir, $"Recording {DateTime.Now:yyyy-MM-dd HH.mm.ss}.mp4");
     }
 
+    /// <summary>The video bit rate for a recording (and for a recording made again with effects) at this quality.</summary>
+    public static uint Bitrate(int width, int height, int fps, RecordQuality quality) =>
+        (uint)Math.Clamp(width * (double)height * fps * quality switch
+        {
+            RecordQuality.Standard => 0.07, RecordQuality.Maximum => 0.22, _ => 0.12,
+        }, 2_000_000, 150_000_000);
+
     /// <summary>Starts recording to <paramref name="path"/>. Throws when the capture or encoder can't start.</summary>
     public static async Task<Recorder> StartAsync(RecordTarget target, RecordOptions opt, string path)
     {
@@ -128,10 +135,7 @@ internal sealed class Recorder
         if (opt.SystemAudio) loop = new AudioCapture(true);
         if (opt.Microphone) mic = new AudioCapture(false);
 
-        uint bitrate = (uint)Math.Clamp(Width * (double)Height * opt.Fps * opt.Quality switch
-        {
-            RecordQuality.Standard => 0.07, RecordQuality.Maximum => 0.22, _ => 0.12,
-        }, 2_000_000, 150_000_000);
+        uint bitrate = Bitrate(Width, Height, opt.Fps, opt.Quality);
         Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
         writer = new MfWriter(FilePath, dev.Device, Width, Height, opt.Fps, bitrate, HasAudio);
 

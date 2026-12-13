@@ -10,6 +10,8 @@ internal static class Icons
     public const string Rectangle = "M2.5,4 H13.5 V12 H2.5 Z";
     public const string Ellipse = "M2,8 A6,4.6 0 1 1 14,8 A6,4.6 0 1 1 2,8 Z";
     public const string Text = "M3,3.5 H13 M8,3.5 V13.5 M5.8,13.5 H10.2";
+    public const string Blur = "M2.5,2.5 H13.5 V13.5 H2.5 Z M5,6.2 Q6.5,4.7 8,6.2 T11,6.2 M5,9.8 Q6.5,8.3 8,9.8 T11,9.8";
+    public const string Zoom = "M10.5,6.5 A4,4 0 1 1 2.5,6.5 A4,4 0 1 1 10.5,6.5 Z M9.4,9.4 L14,14 M6.5,4.6 V8.4 M4.6,6.5 H8.4";
     public const string Pixelate = "M2.5,2.5 H13.5 V13.5 H2.5 Z M6.2,2.5 V13.5 M9.8,2.5 V13.5 M2.5,6.2 H13.5 M2.5,9.8 H13.5";
     public const string Camera = "M2,5 H5 L6.2,3.2 H9.8 L11,5 H14 V13 H2 Z M8,6.8 A2.5,2.5 0 1 1 7.99,6.8";
     public const string Board = "M2,3 H14 V11 H2 Z M5,14 L8,11 L11,14";
@@ -40,6 +42,9 @@ internal static class Icons
     public const string DeleteOne = "M8,1.8 A6.2,6.2 0 1 1 7.99,1.8 M5,8 H11";
     public const string TrimStart = "M4.5,2.5 V13.5 M7,8 H13.5 M10.5,5 L13.5,8 L10.5,11";
     public const string TrimEnd = "M11.5,2.5 V13.5 M2.5,8 H9 M6,5 L9,8 L6,11";
+    /// <summary>Copy and cut: a dashed selection with scissors.</summary>
+    public const string CopyCut = "M1.5,4 V1.5 H4 M6.5,1.5 H9 M1.5,6.5 V9 M1.5,11.5 V14 H4 M6.9,12.5 A1.6,1.6 0 1 1 10.1,12.5 A1.6,1.6 0 1 1 6.9,12.5 Z M10.9,12.5 A1.6,1.6 0 1 1 14.1,12.5 A1.6,1.6 0 1 1 10.9,12.5 Z M9.6,11.2 L13.6,5.2 M11.4,11.2 L7.4,5.2";
+    public const string Paste = "M5.5,3 H3.5 V14.5 H12.5 V3 H10.5 M5.5,1.8 H10.5 V4.6 H5.5 Z M6,8 H10 M6,11 H10";
     public const string Scissors = "M2.5,12 A2,2 0 1 1 6.5,12 A2,2 0 1 1 2.5,12 Z M9.5,12 A2,2 0 1 1 13.5,12 A2,2 0 1 1 9.5,12 Z M5.7,10.4 L11,2.5 M10.3,10.4 L5,2.5";
     public const string KeepAll = "M2.5,8 H13.5 M5,5.5 L2.5,8 L5,10.5 M11,5.5 L13.5,8 L11,10.5";
     public const string Player = "M5,3 L12.5,8 L5,13 Z";

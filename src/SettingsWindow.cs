@@ -472,7 +472,7 @@ internal sealed class SettingsWindow : Window
 
     FrameworkElement BuildCapture()
     {
-        var p = Page("Screen capture", $"Click the tray icon (or press {Key(S.HotkeyCaptureMenu)}) for every kind of capture. Afterwards a menu offers save, save as, copy, print, draw on it, open in another app, copy the text, hide personal details and pin to screen.");
+        var p = Page("Screen capture", $"Click the tray icon (or press {Key(S.HotkeyCaptureMenu)}) for every kind of capture. Afterwards a menu offers save, save as, copy, print, draw on it, open in another app, copy the text, hide personal details, pin to screen and add another capture.");
 
         p.Children.Add(Heading("Saving"));
         p.Children.Add(Card(
@@ -518,6 +518,21 @@ internal sealed class SettingsWindow : Window
             SliderRow("Longest scrolling capture", "Stops when the picture gets this tall.", 5000, 60000, 1000, () => S.ScrollMaxHeight, v => S.ScrollMaxHeight = (int)v, v => $"{v:N0} px", out _),
             Toggle("Keep the screens of the last scrolling capture", "For troubleshooting: the pictures taken while scrolling are kept in the \"Scroll capture screens\" folder, and each new scrolling capture replaces them. Every scrolling capture is also described step by step in ScrollCapture.log. Both are in the settings folder (General › Settings and log › Open folder).",
                 () => S.ScrollKeepScreens, v => S.ScrollKeepScreens = v)));
+
+        p.Children.Add(Heading("Adding captures"));
+        p.Children.Add(Card(
+            Combo("Layout", "How captures joined with Add capture (in the save menu or the editor) are put together. Auto makes rows that come out closest to square; with Each capture floats you drag them anywhere in the save menu's picture (in the editor, every added capture floats). The save menu's Layout button has the same choices.",
+                new[] { (JoinLayout.SideBySide, "Side by side"), (JoinLayout.Stacked, "Stacked, one under the other"), (JoinLayout.Auto, "Auto: closest to square"), (JoinLayout.Floating, "Each capture floats") },
+                () => S.JoinLayout, v => S.JoinLayout = v),
+            Toggle("The same size", "Each capture is scaled to the first one's height (its width when stacked), so a small one isn't lost beside a big one.",
+                () => S.JoinSameSize, v => S.JoinSameSize = v),
+            Combo("Gap", "Space between the captures.",
+                new[] { (JoinGap.None, "None"), (JoinGap.Thin, "Thin (12 px)"), (JoinGap.Wide, "Wide (40 px)") }, () => S.JoinGap, v => S.JoinGap = v),
+            Combo("Background", "Fills the gaps and the space beside smaller captures. Transparent works in PNG and TIFF files; other types get white.",
+                new[] { (JoinBackground.White, "White"), (JoinBackground.Dark, "Dark"), (JoinBackground.Transparent, "Transparent") },
+                () => S.JoinBackground, v => S.JoinBackground = v),
+            Toggle("Step numbers", "1, 2, 3 in the top-left corner of each capture, for step-by-step guides. Captions are typed under the thumbnails in the save menu.",
+                () => S.JoinNumbers, v => S.JoinNumbers = v)));
 
         p.Children.Add(Heading("The editor"));
         p.Children.Add(Card(
@@ -899,7 +914,8 @@ internal sealed class SettingsWindow : Window
             HotkeyRow("Window from list", "Pick from the open windows (even covered or minimized ones).", nameof(S.HotkeyWindowList), () => S.HotkeyWindowList, v => S.HotkeyWindowList = v),
             HotkeyRow("Last region", "The same area as last time, right away.", nameof(S.HotkeyLastRegion), () => S.HotkeyLastRegion, v => S.HotkeyLastRegion = v),
             HotkeyRow("Scrolling capture", "Scroll a window and capture all of it as one picture.", nameof(S.HotkeyScroll), () => S.HotkeyScroll, v => S.HotkeyScroll = v),
-            HotkeyRow("Full web page", "Click a page in your browser; it is captured from top to bottom.", nameof(S.HotkeyWebPage), () => S.HotkeyWebPage, v => S.HotkeyWebPage = v)));
+            HotkeyRow("Full web page", "Click a page in your browser; it is captured from top to bottom.", nameof(S.HotkeyWebPage), () => S.HotkeyWebPage, v => S.HotkeyWebPage = v),
+            HotkeyRow("Add capture", "With a save menu or the editor open: add another capture to it. While adding: back to it without one.", nameof(S.HotkeyAddCapture), () => S.HotkeyAddCapture, v => S.HotkeyAddCapture = v)));
 
         p.Children.Add(Heading("Recording and drawing"));
         p.Children.Add(Card(
@@ -918,6 +934,7 @@ internal sealed class SettingsWindow : Window
             S.HotkeyWindow = d.HotkeyWindow; S.HotkeyWindowList = d.HotkeyWindowList; S.HotkeyLastRegion = d.HotkeyLastRegion;
             S.HotkeyScroll = d.HotkeyScroll; S.HotkeyWebPage = d.HotkeyWebPage; S.HotkeyRecord = d.HotkeyRecord;
             S.HotkeyRecordWindow = d.HotkeyRecordWindow; S.HotkeyRecordScreen = d.HotkeyRecordScreen; S.HotkeyDraw = d.HotkeyDraw;
+            S.HotkeyAddCapture = d.HotkeyAddCapture;
             app.HotkeysEdited();
             ShowPage();
         };

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -18,12 +19,49 @@ using static ReadyZoom.Native;
 
 namespace ReadyZoom;
 
-/// <summary>The menu after a capture: save, save as, copy, print, draw on it, open in another app, copy text, pin.</summary>
-internal sealed class CaptureResultWindow : Window
+/// <summary>
+/// The menu after a capture: save, save as, copy, print, draw on it, open in another app, copy text, pin, and add
+/// another capture. Added captures are joined into one picture (Layout: side by side, stacked, closest to square, or
+/// each floating where it is dragged to in the preview), with a thumbnail for each to move, caption, draw on or take out.
+/// </summary>
+internal sealed class CaptureResultWindow : Window, ICaptureTarget
 {
+    const string PartFormat = "ReadyZoomAndRecord.CapturePart";
+
     readonly App app;
     AppSettings S => app.Settings;
     BitmapSource image;
+    /// <summary>The captures in <see cref="image"/>, in order (one again after a crop, turn or resize in the editor).</summary>
+    readonly List<CapturePart> parts = new();
+    /// <summary>How many captures the picture holds (the same when they became one picture in the editor).</summary>
+    int captures => parts.Sum(p => p.Count);
+    /// <summary>Where each capture is in the joined picture (null while there is only one).</summary>
+    Joined? joined;
+    /// <summary>Hidden while another capture is being taken (Add capture).</summary>
+    bool waiting;
+    readonly TextBlock heading = new() { FontSize = 18, FontWeight = FontWeights.SemiBold };
+    readonly Button layoutButton = new()
+    {
+        Padding = new Thickness(12, 5, 12, 5), Margin = new Thickness(14, 0, 0, 0),
+        VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed,
+    };
+    // Each capture floats: a capture dragged in the preview (the picture it stays on is made again when it is dropped).
+    readonly Grid previewHost = new();
+    readonly Canvas dragLayer = new() { IsHitTestVisible = false };
+    Border previewFrame = null!;
+    int dragPart = -1;
+    Point dragStart, ghostAt;
+    bool dragging;
+    FrameworkElement? ghost;
+    readonly StackPanel strip = new() { Orientation = Orientation.Horizontal };
+    readonly ScrollViewer stripHost = new()
+    {
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed,
+    };
+    readonly DispatcherTimer captionTimer = new() { Interval = TimeSpan.FromMilliseconds(450) };
+    Button saveAsTile = null!;
+    Point? dragFrom;
     readonly string kind;
     readonly string? windowTitle;
     string? tempPath;
@@ -32,7 +70,7 @@ internal sealed class CaptureResultWindow : Window
     readonly TextBlock status = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
     readonly TextBlock sizeNote = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
     readonly Button openIn;
-    readonly UniformGrid tiles = new() { Columns = 3, Margin = new Thickness(-4, 12, -4, 0) };
+    readonly UniformGrid tiles = new() { Columns = 5, Margin = new Thickness(-4, 12, -4, 0) };
     int estimateToken;
     bool saving;
 
@@ -40,6 +78,7 @@ internal sealed class CaptureResultWindow : Window
     {
         this.app = app;
         this.image = image;
+        parts.Add(new CapturePart(image));
         this.kind = kind;
         this.windowTitle = windowTitle;
         Title = "Ready Zoom and Record capture";
@@ -53,24 +92,55 @@ internal sealed class CaptureResultWindow : Window
 
         var root = new StackPanel { Margin = new Thickness(20, 14, 20, 16), Width = 600 };
         var head = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
-        head.Children.Add(new TextBlock { Text = kind + " capture", FontSize = 18, FontWeight = FontWeights.SemiBold });
+        head.Children.Add(heading);
         sizeText.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
         head.Children.Add(sizeText);
+        // Easy to see (accent colored, with an icon), so the layout choices aren't missed once there are several captures.
+        layoutButton.Content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Children =
+            {
+                new TextBlock { Text = "\uE8A9", FontFamily = Kit.Glyphs, FontSize = 15, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) },
+                new TextBlock { Text = "Layout", FontSize = 14, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center },
+                new TextBlock { Text = "▾", FontSize = 13, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) },
+            },
+        };
+        if (TryFindResource("AccentButtonStyle") is Style accentStyle) layoutButton.Style = accentStyle;
+        layoutButton.ToolTip = WrappedTip("Layout: how the captures are put together\n\nSide by side, stacked, closest to square, or each " +
+            "capture floats (drag them anywhere in the picture). Also the same size, the gap, the background and step numbers.");
+        layoutButton.Click += (_, _) => Run(ShowLayoutMenu);
+        head.Children.Add(layoutButton);
         root.Children.Add(head);
 
-        var frame = new Border
+        previewHost.Children.Add(preview);
+        previewHost.Children.Add(dragLayer);
+        var frame = previewFrame = new Border
         {
             CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1), Padding = new Thickness(6),
-            Child = preview, HorizontalAlignment = HorizontalAlignment.Center, ToolTip = "Click to draw on it",
+            Child = previewHost, HorizontalAlignment = HorizontalAlignment.Center, ToolTip = "Click to draw on it",
         };
         frame.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
         frame.SetResourceReference(Border.BackgroundProperty, "CardBackgroundFillColorDefaultBrush");
-        preview.MouseLeftButtonUp += (_, _) => Edit();
+        preview.MouseLeftButtonDown += OnPreviewDown;
+        preview.MouseMove += OnPreviewMove;
+        preview.MouseLeftButtonUp += OnPreviewUp;
+        preview.LostMouseCapture += (_, _) => EndPreviewDrag();
         RenderOptions.SetBitmapScalingMode(preview, BitmapScalingMode.HighQuality);
         root.Children.Add(frame);
+        stripHost.Content = strip;
+        root.Children.Add(stripHost);
+        captionTimer.Tick += (_, _) => { captionTimer.Stop(); Run(Rebuild); };
 
         tiles.Children.Add(Tile("", "Save", "Ctrl+S", Save, accent: true));
         tiles.Children.Add(Tile("", "Save as…", "Ctrl+Shift+S", SaveAs));
+        saveAsTile = (Button)tiles.Children[tiles.Children.Count - 1];
+        tiles.Children.Add(Tile("\uE710", "Add capture", "A", AddCapture,
+            tip: "Add another capture (A)\n\nThis window steps aside and a small bar appears at the top of the screen. Go to what you " +
+                 "want to capture, then pick Region, Window or Screen on the bar (or use your capture shortcuts or the tray menu).\n\n" +
+                 "You come back here with both in one picture, side by side unless Layout says otherwise, and a thumbnail for each to " +
+                 "move, caption or take out. Add as many as you like. Ctrl+V adds a picture from the clipboard, and picture files can " +
+                 "be dropped here."));
         tiles.Children.Add(Tile("", "Copy", "Ctrl+C", Copy));
         tiles.Children.Add(Tile("", "Print…", "Ctrl+P", Print));
         tiles.Children.Add(Tile("", "Draw on it", "D", Edit));
@@ -115,11 +185,17 @@ internal sealed class CaptureResultWindow : Window
         status.Text = $"Saves as {S.CaptureFormat.ToString().ToUpperInvariant()} in {S.SaveFolder}";
         foot.Children.Add(status);
         root.Children.Add(foot);
+        root.Focusable = true;               // where Esc in a caption box sends the keyboard (no focus box on anything)
+        root.FocusVisualStyle = null;
         Content = root;
 
         ShowImage();
         PreviewKeyDown += OnKey;
         Loaded += (_, _) => PlaceOnMonitor();
+        Closed += (_, _) => app.CaptureTargetClosed(this);
+        AllowDrop = true;
+        DragOver += OnDragOver;
+        Drop += OnDrop;
     }
 
     void PlaceOnMonitor()
@@ -136,9 +212,401 @@ internal sealed class CaptureResultWindow : Window
     void ShowImage()
     {
         preview.Source = image;
+        heading.Text = captures > 1 ? $"{captures} captures" : kind + " capture";
+        layoutButton.Visibility = parts.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        previewFrame.ToolTip = Floating ? "Drag a capture to move it (it comes over the others), or click to draw on it" : "Click to draw on it";
         sizeText.Text = $"{image.PixelWidth} × {image.PixelHeight} px";
         tempPath = null;
         UpdateEstimate();
+    }
+
+    public int CaptureCount => captures;
+
+    /// <summary>The look from Settings, with "transparent" only for file types that keep it (PNG, TIFF).</summary>
+    JoinStyle JoinLook => JoinStyle.From(S, S.CaptureFormat is ImageFormat.Png or ImageFormat.Tiff);
+
+    /// <summary>The picture made again from the captures (after adding, taking out, moving, a caption or the layout).</summary>
+    void Rebuild()
+    {
+        if (parts.Count == 1) { image = parts[0].Picture; joined = null; }
+        else { joined = Joiner.Render(parts, JoinLook); image = joined.Picture; }
+        ShowImage();
+    }
+
+    /// <summary>Add capture: this window steps aside until the next capture (or the bar's Back) brings it back.</summary>
+    public void AddCapture()
+    {
+        if (saving || waiting) return;
+        waiting = true;
+        Hide();
+        app.BeginAddCapture(this);
+    }
+
+    /// <summary>Back on screen, centered on the monitor the mouse is on, with the keyboard.</summary>
+    public void ComeBack()
+    {
+        waiting = false;
+        Show();
+        Dispatcher.BeginInvoke(PlaceOnMonitor, DispatcherPriority.Loaded);
+    }
+
+    /// <summary>A capture taken after Add capture: it joins the others, and this window comes back.</summary>
+    public void Append(BitmapSource picture)
+    {
+        if (AddPart(picture))
+            status.Text = Floating ? "Added beside the others: drag any capture in the picture to move it."
+                : captures == 2 ? "Added. Save keeps both in one picture; Layout (at the top) arranges them, or lets each capture float."
+                : $"Added. Save keeps all {captures} in one picture.";
+        ComeBack();
+    }
+
+    bool AddPart(BitmapSource picture)
+    {
+        parts.Add(new CapturePart(picture) { Z = parts.Count == 0 ? 0 : parts.Max(p => p.Z) + 1 });   // over the others
+        try
+        {
+            Rebuild();
+            BuildStrip();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            parts.RemoveAt(parts.Count - 1);
+            Rebuild();
+            BuildStrip();
+            Log.Error("add capture", ex);
+            status.Text = "Couldn't add it: " + ex.Message;
+            return false;
+        }
+    }
+
+    void RemoveAt(int i)
+    {
+        if (parts.Count < 2 || i < 0 || i >= parts.Count) return;
+        parts.RemoveAt(i);
+        Rebuild();
+        BuildStrip();
+        status.Text = captures == 1 ? "Back to one picture." : $"Took it out; {captures} left.";
+    }
+
+    void TakeOutLast() => RemoveAt(parts.Count - 1);
+
+    void MoveTo(int from, int to)
+    {
+        if (from == to || from < 0 || to < 0 || from >= parts.Count || to >= parts.Count) return;
+        var p = parts[from];
+        parts.RemoveAt(from);
+        parts.Insert(to, p);
+        Rebuild();
+        BuildStrip();
+    }
+
+    /// <summary>Draw on one capture by itself (right-click or double-click its thumbnail).</summary>
+    void EditPart(int i)
+    {
+        var ed = new ImageEditorWindow(app, parts[i].Picture) { Owner = this };
+        if (ed.ShowDialog() != true || ed.Result == null) return;
+        parts[i].Picture = ed.Result;
+        Rebuild();
+        BuildStrip();
+        status.Text = $"Your changes are now part of capture {i + 1}.";
+    }
+
+    /// <summary>The thumbnails under the preview: one for each capture, to move, caption, draw on or take out.</summary>
+    void BuildStrip()
+    {
+        strip.Children.Clear();
+        stripHost.Visibility = parts.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        if (parts.Count < 2) return;
+        for (int i = 0; i < parts.Count; i++) strip.Children.Add(Thumb(i));
+    }
+
+    FrameworkElement Thumb(int i)
+    {
+        var part = parts[i];
+        var pic = part.Picture;
+        double tw = Math.Clamp(64.0 * pic.PixelWidth / Math.Max(1, pic.PixelHeight), 40, 150);
+        var img = new Image { Source = pic, Width = tw, Height = 64, Stretch = Stretch.Uniform };
+        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+        var number = new Border
+        {
+            Background = Kit.BarBrush, CornerRadius = new CornerRadius(4), Padding = new Thickness(5, 0, 5, 1), Margin = new Thickness(2),
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, IsHitTestVisible = false,
+            Child = new TextBlock { Text = (i + 1).ToString(CultureInfo.CurrentCulture), FontSize = 11, Foreground = Brushes.White },
+        };
+        var remove = new Button
+        {
+            Content = new TextBlock { Text = "", FontFamily = Kit.Glyphs, FontSize = 9, Foreground = Brushes.White }, Padding = new Thickness(5),
+            Background = Kit.BarBrush, BorderThickness = new Thickness(0), MinWidth = 0, MinHeight = 0,
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(2),
+            ToolTip = "Take this one out",
+        };
+        remove.Click += (_, _) => Run(() => RemoveAt(i));
+        var picGrid = new Grid { Width = tw, Height = 64, Background = Brushes.Transparent, Cursor = Cursors.SizeAll, HorizontalAlignment = HorizontalAlignment.Left };
+        picGrid.Children.Add(img);
+        picGrid.Children.Add(number);
+        picGrid.Children.Add(remove);
+
+        var caption = new TextBox { Text = part.Caption, FontSize = 12, Margin = new Thickness(0, 5, 0, 0), ToolTip = "A caption under this capture in the picture" };
+        var hint = new TextBlock
+        {
+            Text = "Caption", FontSize = 12, IsHitTestVisible = false, Margin = new Thickness(11, 11, 0, 0),
+            Visibility = part.Caption.Length == 0 ? Visibility.Visible : Visibility.Collapsed,
+        };
+        hint.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorTertiaryBrush");
+        caption.TextChanged += (_, _) =>
+        {
+            part.Caption = caption.Text;
+            hint.Visibility = caption.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            captionTimer.Stop();
+            captionTimer.Start();
+        };
+        var captionGrid = new Grid();
+        captionGrid.Children.Add(caption);
+        captionGrid.Children.Add(hint);
+
+        var stack = new StackPanel { Width = Math.Max(118, tw) };
+        stack.Children.Add(picGrid);
+        stack.Children.Add(captionGrid);
+        var card = new Border
+        {
+            Child = stack, Padding = new Thickness(5), Margin = new Thickness(0, 0, 8, 4), CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1), AllowDrop = true, Background = Brushes.Transparent,
+            ToolTip = $"Capture {i + 1}: drag it to move it, double-click to draw on it, right-click for more",
+        };
+        card.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
+
+        // Drag a thumbnail onto another to move it there.
+        picGrid.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            if (remove.IsMouseOver) return;
+            if (e.ClickCount == 2) { e.Handled = true; dragFrom = null; Run(() => EditPart(i)); return; }
+            dragFrom = e.GetPosition(this);
+        };
+        picGrid.PreviewMouseMove += (_, e) =>
+        {
+            if (dragFrom is not Point f || e.LeftButton != MouseButtonState.Pressed) return;
+            var p = e.GetPosition(this);
+            if (Math.Abs(p.X - f.X) < 6 && Math.Abs(p.Y - f.Y) < 6) return;
+            dragFrom = null;
+            DragDrop.DoDragDrop(card, new DataObject(PartFormat, i), DragDropEffects.Move);
+        };
+        picGrid.PreviewMouseLeftButtonUp += (_, _) => dragFrom = null;
+        card.DragOver += (_, e) =>
+        {
+            if (!e.Data.GetDataPresent(PartFormat)) return;
+            e.Effects = DragDropEffects.Move;
+            e.Handled = true;
+        };
+        card.Drop += (_, e) =>
+        {
+            if (e.Data.GetData(PartFormat) is not int from) return;
+            e.Handled = true;
+            Run(() => MoveTo(from, i));
+        };
+
+        var menu = new ContextMenu();
+        void Item(string text, Action a, bool enabled = true)
+        {
+            var m = new MenuItem { Header = text, IsEnabled = enabled };
+            m.Click += (_, _) => Run(a);
+            menu.Items.Add(m);
+        }
+        Item("Move left", () => MoveTo(i, i - 1), i > 0);
+        Item("Move right", () => MoveTo(i, i + 1), i < parts.Count - 1);
+        menu.Items.Add(new Separator());
+        Item("Draw on this one…", () => EditPart(i));
+        Item("Take it out", () => RemoveAt(i));
+        card.ContextMenu = menu;
+        return card;
+    }
+
+    /// <summary>Layout ▾: how the captures are put together (the same choices as Settings › Capture › Adding captures).</summary>
+    void ShowLayoutMenu()
+    {
+        var menu = new ContextMenu { PlacementTarget = layoutButton, Placement = PlacementMode.Bottom };
+        void Choice<T>(string text, T value, Func<T> get, Action<T> set)
+        {
+            var m = new MenuItem { Header = text, IsCheckable = true, IsChecked = EqualityComparer<T>.Default.Equals(get(), value) };
+            m.Click += (_, _) => Run(() => { set(value); app.Changed(); Rebuild(); });
+            menu.Items.Add(m);
+        }
+        Choice("Side by side", JoinLayout.SideBySide, () => S.JoinLayout, v => S.JoinLayout = v);
+        Choice("Stacked, one under the other", JoinLayout.Stacked, () => S.JoinLayout, v => S.JoinLayout = v);
+        Choice("Auto: rows that come out closest to square", JoinLayout.Auto, () => S.JoinLayout, v => S.JoinLayout = v);
+        Choice("Each capture floats: drag them anywhere in the picture", JoinLayout.Floating, () => S.JoinLayout, v =>
+        {
+            // They start where they are now, so nothing jumps.
+            if (v == JoinLayout.Floating && joined != null)
+                for (int i = 0; i < parts.Count; i++) parts[i].At ??= new Point(joined.Places[i].X, joined.Places[i].Y);
+            S.JoinLayout = v;
+        });
+        menu.Items.Add(new Separator());
+        Choice(S.JoinLayout == JoinLayout.Stacked ? "The same width as the first" : "The same height as the first", !S.JoinSameSize,
+               () => false, v => S.JoinSameSize = v);
+        ((MenuItem)menu.Items[^1]).IsChecked = S.JoinSameSize;
+        menu.Items.Add(new Separator());
+        Choice("No gap", JoinGap.None, () => S.JoinGap, v => S.JoinGap = v);
+        Choice("A thin gap", JoinGap.Thin, () => S.JoinGap, v => S.JoinGap = v);
+        Choice("A wide gap", JoinGap.Wide, () => S.JoinGap, v => S.JoinGap = v);
+        menu.Items.Add(new Separator());
+        Choice("White background", JoinBackground.White, () => S.JoinBackground, v => S.JoinBackground = v);
+        Choice("Dark background", JoinBackground.Dark, () => S.JoinBackground, v => S.JoinBackground = v);
+        Choice("Transparent background (PNG and TIFF files)", JoinBackground.Transparent, () => S.JoinBackground, v => S.JoinBackground = v);
+        menu.Items.Add(new Separator());
+        Choice("Step numbers: 1, 2, 3 in the corner", !S.JoinNumbers, () => false, v => S.JoinNumbers = v);
+        ((MenuItem)menu.Items[^1]).IsChecked = S.JoinNumbers;
+        menu.Items.Add(new MenuItem { Header = "Captions: type them under the thumbnails", IsEnabled = false });
+        menu.IsOpen = true;
+    }
+
+    /// <summary>Each capture floats: captures can be dragged in the preview.</summary>
+    bool Floating => S.JoinLayout == JoinLayout.Floating && joined != null && parts.Count > 1;
+
+    double PreviewScale => preview.ActualWidth > 0 && image.PixelWidth > 0 ? preview.ActualWidth / image.PixelWidth : 1;
+
+    /// <summary>The capture under a point of the preview (the one on top), or -1.</summary>
+    int PartAt(Point p)
+    {
+        if (!Floating) return -1;
+        double sc = PreviewScale;
+        double x = p.X / sc, y = p.Y / sc;
+        for (int k = joined!.Order.Length - 1; k >= 0; k--)
+        {
+            int i = joined.Order[k];
+            var r = joined.Places[i];
+            if (x >= r.X && x < r.X + r.Width && y >= r.Y && y < r.Y + r.Height) return i;
+        }
+        return -1;
+    }
+
+    void OnPreviewDown(object sender, MouseButtonEventArgs e)
+    {
+        dragPart = PartAt(e.GetPosition(preview));
+        if (dragPart < 0) return;
+        dragStart = e.GetPosition(preview);
+        dragging = false;
+        preview.CaptureMouse();
+        e.Handled = true;
+    }
+
+    void OnPreviewMove(object sender, MouseEventArgs e)
+    {
+        var p = e.GetPosition(preview);
+        if (dragPart < 0 || e.LeftButton != MouseButtonState.Pressed)
+        {
+            preview.Cursor = PartAt(p) >= 0 ? Cursors.SizeAll : Cursors.Hand;
+            return;
+        }
+        var d = p - dragStart;
+        if (!dragging)
+        {
+            if (Math.Abs(d.X) < 4 && Math.Abs(d.Y) < 4) return;
+            dragging = true;
+            ShowGhost();
+        }
+        Canvas.SetLeft(ghost!, ghostAt.X + d.X);
+        Canvas.SetTop(ghost!, ghostAt.Y + d.Y);
+    }
+
+    /// <summary>The capture being dragged, following the mouse, and a faded space where it was.</summary>
+    void ShowGhost()
+    {
+        var r = joined!.Places[dragPart];
+        double sc = PreviewScale;
+        var fill = JoinLook.Fill ?? Colors.White;
+        var hole = new System.Windows.Shapes.Rectangle
+        {
+            Width = r.Width * sc, Height = r.Height * sc, Fill = new SolidColorBrush(Color.FromArgb(190, fill.R, fill.G, fill.B)),
+            Stroke = Brushes.DodgerBlue, StrokeThickness = 1, StrokeDashArray = new DoubleCollection { 4, 3 },
+        };
+        Canvas.SetLeft(hole, r.X * sc);
+        Canvas.SetTop(hole, r.Y * sc);
+        dragLayer.Children.Add(hole);
+        var img = new Image { Source = parts[dragPart].Picture, Width = r.Width * sc, Height = r.Height * sc, Stretch = Stretch.Fill };
+        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+        ghost = new Border { Child = img, BorderBrush = Brushes.DodgerBlue, BorderThickness = new Thickness(2), Margin = new Thickness(-2), Opacity = 0.92 };
+        ghostAt = new Point(r.X * sc, r.Y * sc);
+        Canvas.SetLeft(ghost, ghostAt.X);
+        Canvas.SetTop(ghost, ghostAt.Y);
+        dragLayer.Children.Add(ghost);
+    }
+
+    void OnPreviewUp(object sender, MouseButtonEventArgs e)
+    {
+        if (dragPart >= 0 && dragging)
+        {
+            var d = (e.GetPosition(preview) - dragStart) / PreviewScale;
+            var part = parts[dragPart];
+            var at = part.At ?? new Point(joined!.Places[dragPart].X, joined.Places[dragPart].Y);
+            part.At = new Point(Math.Round(at.X + d.X), Math.Round(at.Y + d.Y));
+            part.Z = parts.Max(x => x.Z) + 1;          // it comes over the others
+            EndPreviewDrag();
+            e.Handled = true;
+            Run(Rebuild);
+            status.Text = "Moved. Drag the captures anywhere; the picture grows or shrinks to fit them.";
+            return;
+        }
+        EndPreviewDrag();
+        Edit();                                       // a click draws on it
+    }
+
+    void EndPreviewDrag()
+    {
+        dragPart = -1;
+        dragging = false;
+        ghost = null;
+        dragLayer.Children.Clear();
+        if (preview.IsMouseCaptured) preview.ReleaseMouseCapture();
+    }
+
+    /// <summary>Ctrl+V: a picture on the clipboard (or picture files copied in File Explorer) joins the others.</summary>
+    void Paste()
+    {
+        var pics = Joiner.FromClipboard();
+        if (pics.Count == 0) { status.Text = "There's no picture on the clipboard."; return; }
+        int added = pics.Count(AddPart);
+        if (added > 0) status.Text = added == 1 ? "Added the picture from the clipboard." : $"Added {added} pictures from the clipboard.";
+    }
+
+    void OnDragOver(object sender, DragEventArgs e)
+    {
+        if (e.Handled || e.Data.GetDataPresent(PartFormat)) return;
+        e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    /// <summary>Picture files dropped on the window join the others.</summary>
+    void OnDrop(object sender, DragEventArgs e)
+    {
+        if (e.Handled || e.Data.GetData(DataFormats.FileDrop) is not string[] files) return;
+        e.Handled = true;
+        int added = 0;
+        foreach (var f in files)
+            if (Joiner.LoadFile(f) is { } pic && AddPart(pic)) added++;
+        status.Text = added == 0 ? "Only pictures can be added (PNG, JPEG, BMP, GIF, TIFF, WebP)."
+            : added == 1 ? "Added the picture." : $"Added {added} pictures.";
+        Activate();
+    }
+
+    /// <summary>The app is about to close with captures here (or this menu was waiting for another): save them first?</summary>
+    public async Task<bool> AskBeforeAppCloses()
+    {
+        Activate();
+        string what = captures > 1 ? $"these {captures} captures (as one picture)" : "this capture";
+        var r = MessageBox.Show(this, $"Save {what} before Ready Zoom and Record closes? It goes in your capture folder.\n\n" +
+            "No closes without saving it. Cancel keeps Ready Zoom and Record open.",
+            "Ready Zoom and Record", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning, MessageBoxResult.Yes);
+        if (r == MessageBoxResult.Cancel) return false;
+        if (r == MessageBoxResult.No) return true;
+        try
+        {
+            var saved = await Output.SaveAsync(image, S, kind, windowTitle, this);
+            if (saved == null) return false;
+            app.NotifySaved(saved);
+            return true;
+        }
+        catch (Exception ex) { Log.Error("save before exit", ex); return false; }
     }
 
     /// <summary>How big the file will be, and with a size limit, what Save will do to fit it (worked out in the background).</summary>
@@ -192,6 +660,12 @@ internal sealed class CaptureResultWindow : Window
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         var mods = Keyboard.Modifiers;
         bool ctrl = (mods & ModifierKeys.Control) != 0, shift = (mods & ModifierKeys.Shift) != 0;
+        if (Keyboard.FocusedElement is TextBox)
+        {
+            // Typing a caption: letters are text here. Esc leaves the box; Ctrl+S and Ctrl+P still save and print.
+            if (key == Key.Escape) { e.Handled = true; Keyboard.Focus((IInputElement)Content); return; }
+            if (!(ctrl && key is Key.S or Key.P)) return;
+        }
         Action? a = key switch
         {
             Key.Escape => Close,
@@ -204,6 +678,9 @@ internal sealed class CaptureResultWindow : Window
             Key.T when mods == ModifierKeys.None => CopyText,
             Key.H when mods == ModifierKeys.None => HideDetails,
             Key.P when mods == ModifierKeys.None => Pin,
+            Key.A when mods == ModifierKeys.None => AddCapture,
+            Key.Z when ctrl && !shift && parts.Count > 1 => TakeOutLast,
+            Key.V when ctrl && !shift => Paste,
             _ => null,
         };
         if (a == null) return;
@@ -213,7 +690,55 @@ internal sealed class CaptureResultWindow : Window
 
     void Save() => _ = SaveAsync(false);
 
-    void SaveAs() => _ = SaveAsync(true);
+    /// <summary>Save as: with several captures, as one picture or each as its own file.</summary>
+    void SaveAs()
+    {
+        if (parts.Count < 2) { _ = SaveAsync(true); return; }
+        var menu = new ContextMenu { PlacementTarget = saveAsTile, Placement = PlacementMode.Bottom };
+        var one = new MenuItem { Header = "As one picture…", ToolTip = "Choose where, the name and the file type" };
+        one.Click += (_, _) => _ = SaveAsync(true);
+        var each = new MenuItem
+        {
+            Header = $"Each as its own file ({parts.Count} files)",
+            ToolTip = $"In {S.SaveFolder}, named as Save names them, without the captions and step numbers",
+        };
+        each.Click += (_, _) => _ = SaveEachAsync();
+        menu.Items.Add(one);
+        menu.Items.Add(each);
+        menu.IsOpen = true;
+    }
+
+    async Task SaveEachAsync()
+    {
+        if (saving) return;
+        saving = true;
+        tiles.IsEnabled = false;
+        try
+        {
+            SavedPicture? last = null;
+            int n = 0;
+            foreach (var p in parts.ToList())
+            {
+                status.Text = $"Saving {n + 1} of {parts.Count}…";
+                var saved = await Output.SaveAsync(p.Picture, S, kind, windowTitle, this);
+                if (saved == null) break;
+                if (last != null) CaptureHistory.Add(last.Path);
+                last = saved;
+                n++;
+            }
+            if (last == null) { status.Text = ""; return; }
+            app.NotifySaved(last.Path, (n > 1 ? $"…and {n - 1} more beside it." : null) + (last.PathCopied ? "\nIts path is on the clipboard." : ""));
+            if (n == parts.Count) Close();
+            else status.Text = $"Saved {n} of {parts.Count}.";
+        }
+        catch (OperationCanceledException) { status.Text = ""; }
+        catch (Exception ex) { Log.Error("capture save each", ex); status.Text = "That didn't work: " + ex.Message; }
+        finally
+        {
+            saving = false;
+            tiles.IsEnabled = true;
+        }
+    }
 
     async Task SaveAsync(bool ask)
     {
@@ -255,12 +780,26 @@ internal sealed class CaptureResultWindow : Window
 
     void Edit(bool hideDetails)
     {
+        var before = image;
+        var shown = joined;
         var ed = new ImageEditorWindow(app, image) { Owner = this };
         if (hideDetails) ed.ContentRendered += (_, _) => _ = ed.HideDetailsAsync();
         if (ed.ShowDialog() == true && ed.Result != null)
         {
-            image = ed.Result;
+            var result = ed.Result;
+            // Each capture takes what was drawn over it, so they can still be moved, laid out or taken out. When the
+            // picture changed size (cropped, turned, resized) that can't be done, and the captures become one picture.
+            bool split = shown != null && Joiner.SplitBack(parts, shown with { Picture = before }, Joiner.Render(parts, JoinLook, decorations: false).Picture, result);
+            if (!split)
+            {
+                int total = captures;
+                parts.Clear();
+                parts.Add(new CapturePart(result) { Count = total });
+                joined = null;
+            }
+            image = result;                 // as drawn, including anything over the gaps (until it is laid out again)
             ShowImage();
+            BuildStrip();
             status.Text = "Your changes are now part of the picture.";
         }
     }
@@ -268,7 +807,17 @@ internal sealed class CaptureResultWindow : Window
     /// <summary>"Open in" › the app's own editor: the picture moves to a window of its own, and this menu closes.</summary>
     void OpenEditor()
     {
-        var ed = new ImageEditorWindow(app, image, standalone: true, kind, windowTitle);
+        ImageEditorWindow ed;
+        if (Floating)
+        {
+            // Each capture floats there too: a picture of its own (with its caption and number) to drag or resize.
+            var st = JoinStyle.From(S, false);
+            var shown = Joiner.Render(parts, st);
+            var fill = st.Fill ?? Colors.White;
+            ed = new ImageEditorWindow(app, ImageEditorWindow.Blank(shown.Picture.PixelWidth, shown.Picture.PixelHeight, fill), standalone: true, kind, windowTitle);
+            ed.FloatPieces(Joiner.Pieces(parts, st, shown), fill);
+        }
+        else ed = new ImageEditorWindow(app, image, standalone: true, kind, windowTitle);
         ed.Show();
         ed.Activate();
         Close();
@@ -347,7 +896,7 @@ internal sealed class CaptureResultWindow : Window
 /// dialog that hands the picture back to the capture menu (Done); opened from "Open in" it stands on its own, with
 /// Save, Save as and Copy.
 /// </summary>
-internal sealed class ImageEditorWindow : Window
+internal sealed class ImageEditorWindow : Window, ICaptureTarget
 {
     public BitmapSource? Result { get; private set; }
     readonly App app;
@@ -372,13 +921,34 @@ internal sealed class ImageEditorWindow : Window
     readonly DispatcherTimer toastTimer = new();
     readonly Menu menuBar;
     Border? resizeButton, canvasButton, grayButton, wheelButton, openInButton;
-    MenuItem? grayItem, wheelItem;
+    MenuItem? grayItem, wheelItem, canvasItem;
+
+    // Canvas mode (the Canvas button): grab bars beyond the picture's edges that drag the canvas bigger.
+    readonly Grid stageGrid = new();
+    readonly Canvas behind = new() { IsHitTestVisible = false };      // the new space, while a bar is dragged
+    readonly Canvas front = new();                                    // the bars, the new edge and its size
+    bool canvasMode;
+    readonly Border?[] canvasBars = new Border?[4];                     // top, left, right, bottom (as in Canvas size)
+    readonly int[] grow = new int[4];
+    int dragSide = -1;
+    Point dragFrom;
+    System.Windows.Shapes.Rectangle? growFill, growEdge;
+    Border? growLabel;
     ContextMenu? openInMenu;
     object? savedAt;          // the last change when it was saved
     string? savedPath;
     bool saving, closeAnyway;
 
     readonly bool fromFile;           // opened from a saved file (Recent): closing it unchanged asks nothing
+    int captureCount = 1;             // captures in the picture (Add capture joins more)
+    public bool Standalone => standalone;
+
+    // After Add capture every capture floats on the canvas, a picture of its own to drag anywhere (see Append).
+    bool floating;
+    Color floatFill = Colors.White;   // the canvas around them (Settings › Capture › Adding captures › Background)
+    BitmapSource? under;              // the picture with the floating captures on it, made when needed
+    BitmapSource? underOf;            // the picture it was made from
+    MenuItem? fitItem;
 
     public ImageEditorWindow(App app, BitmapSource source, bool standalone = false, string kind = "Region", string? windowTitle = null, bool fromFile = false)
     {
@@ -399,28 +969,53 @@ internal sealed class ImageEditorWindow : Window
         ann = new Annotator(s)
         {
             Zoom = () => viewZoom,
-            Pixelate = (r, block) => Annotator.PixelatedCopy(flattening ?? Shown, Annotator.PixelRect(r, 1), block),
-            Crop = r => Annotator.Cut(Shown, Annotator.PixelRect(r, 1)),
+            Pixelate = (r, block) => Annotator.PixelatedCopy(Under(), Annotator.PixelRect(r, 1), block),
             CropPicture = CropTo,
+            Snapshot = SnapshotArea,           // Copy & Cut, in place of Copy a part
+            ClearPicture = WhitenArea,
+            Backdrop = Under,
+            CaptureMoved = OnCaptureMoved,
+            FitCanvas = FitCanvasToContent,
+            ViewCenter = () => viewer!.TranslatePoint(new Point(viewer.ViewportWidth / 2, viewer.ViewportHeight / 2), content!),
             Message = Toast,
+        };
+        ann.Changed += () =>
+        {
+            under = null;               // a capture may have moved, come or gone: pixelated areas show what is under them now
+            if (floating) Dispatcher.BeginInvoke(ann.RefreshPixels, DispatcherPriority.Background);
         };
         img = new Image { Source = src, Stretch = Stretch.Fill };
         content = new Grid { Width = src.PixelWidth, Height = src.PixelHeight, Background = Brushes.White };
         content.Children.Add(img);
         content.Children.Add(ann.Surface);
-        var host = new Border { Child = content, LayoutTransform = scale, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(20) };
+        stageGrid.Children.Add(behind);
+        stageGrid.Children.Add(content);
+        stageGrid.Children.Add(front);
+        var host = new Border { Child = stageGrid, LayoutTransform = scale, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(20) };
         viewer = new ScrollViewer { Content = host, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
 
         // Laid out the way picture editors usually are: a menu bar, a toolbar for the file and edit actions and the zoom,
         // a row for the colors, the thickness and the tool's options, and the drawing tools down the left side.
         var strip = new WrapPanel { Orientation = Orientation.Vertical, Margin = new Thickness(5, 6, 5, 6) };
         ann.AddToolButtons(strip, vertical: true);
+        if (ann.ToolButton(DrawTool.CopyCut) is { } copyCut)
+            copyCut.ToolTip = CaptureResultWindow.WrappedTip(
+                "Copy & Cut (S)\n\nDrag over a part of the picture (a rectangle, an ellipse or freehand: choose in the row at the " +
+                "top), and a bar beside it has Copy and Cut. Copy puts the part, with your drawing on it, on the clipboard for " +
+                "other apps; Cut does too and leaves white where it was. Paste then puts it back as a piece you can drag " +
+                "anywhere, resize, and give a border or a shadow.\n\nCtrl+C, Ctrl+X and Ctrl+V work as well; Ctrl+V also pastes " +
+                "a picture copied in another app. With no part selected, Ctrl+C copies the whole picture.");
         strip.Children.Add(Kit.LineAcross());
         strip.Children.Add(StripButton(Icons.RotateLeft, "Turn left (counter-clockwise)", () => Turn(false)));
         strip.Children.Add(StripButton(Icons.RotateRight, "Turn right (clockwise)", () => Turn(true)));
         resizeButton = StripButton(Icons.Resize, "Resize the picture", () => ResizeMenu(resizeButton!));
         strip.Children.Add(resizeButton);
-        canvasButton = StripButton(Icons.Canvas, "Make the canvas bigger: add space on every side, or only on some", () => CanvasMenu(canvasButton!));
+        canvasButton = Kit.IconButton(Icons.Canvas, "", ToggleCanvasBars, () => CanvasMenu(canvasButton!));
+        canvasButton.Margin = new Thickness(0, 1, 0, 1);
+        canvasButton.ToolTip = CaptureResultWindow.WrappedTip(
+            "Canvas: make it bigger\n\nClick for a grab bar on each side of the picture, and drag a bar outward to add space " +
+            "there (Shift adds the same on the opposite side). Click Canvas again (or Esc) when done.\n\nRight-click for " +
+            "exact sizes in pixels, inches or centimeters, and the color of the new space.");
         strip.Children.Add(canvasButton);
         strip.Children.Add(Kit.LineAcross());
         strip.Children.Add(StripButton(Icons.Invert, "Invert the picture's colors (your drawings keep theirs)", Invert));
@@ -428,13 +1023,30 @@ internal sealed class ImageEditorWindow : Window
         strip.Children.Add(grayButton);
         var side = Strip(strip, new Thickness(0, 0, 1, 0));
 
+        // The zoom first, then the file actions, then the editing ones, Hide details and Settings.
+        zoomText.MinWidth = 42; zoomText.TextAlignment = TextAlignment.Right;
+        Border zoomButton = null!;
+        zoomButton = Kit.Button(Kit.Row(zoomText, Kit.Chevron()), "Zoom level: click for a list (100% is actual size)", () => ZoomMenu(zoomButton));
+        wheelButton = Kit.IconButton(Icons.Wheel, "", () => SetWheelZoom(!S.WheelZoom));
         var actions = new WrapPanel();
+        actions.Children.Add(Kit.IconButton(Icons.Minus, "Zoom out (Ctrl+minus or Ctrl+wheel)", () => ZoomAt(viewZoom / 1.25)));
+        actions.Children.Add(zoomButton);
+        actions.Children.Add(Kit.IconButton(Icons.Plus, "Zoom in (Ctrl+plus or Ctrl+wheel)", () => ZoomAt(viewZoom * 1.25)));
+        actions.Children.Add(Kit.IconButton(Icons.Fit, "Fit in the window (Ctrl+0)", FitZoom));
+        actions.Children.Add(wheelButton);
+        actions.Children.Add(Kit.Separator());
         if (standalone)
         {
             actions.Children.Add(Kit.IconButton(Icons.Floppy, $"Save to {s.SaveFolder} (Ctrl+S); after that, saves over the same file", () => _ = SaveAsync(false)));
             actions.Children.Add(Kit.IconButton(Icons.FloppyAs, "Save as: choose where, the name and the file type (Ctrl+Shift+S)", () => _ = SaveAsync(true)));
+            var add = Kit.GlyphButton("\uE710", "", AddCapture, 15);
+            add.ToolTip = CaptureResultWindow.WrappedTip(
+                "Add another capture\n\nThis window steps aside and a small bar appears at the top of the screen: take a region, a " +
+                "window or the screen there (or with your capture shortcuts). It comes in to the right or below, as Settings › " +
+                "Capture › Adding captures says, and from then on every capture floats: drag it anywhere, or a corner to resize " +
+                "it, to arrange them as you like. Your drawings stay where they are. Ctrl+Z takes it out again.");
+            actions.Children.Add(add);
         }
-        actions.Children.Add(Kit.IconButton(Icons.Copy, "Copy the picture with your drawing (Ctrl+C)", Copy));
         actions.Children.Add(Kit.IconButton(Icons.Print, "Print… (Ctrl+P)", Print));
         if (standalone)
         {
@@ -445,7 +1057,7 @@ internal sealed class ImageEditorWindow : Window
         actions.Children.Add(Kit.IconButton(Icons.Undo, "Undo (Ctrl+Z)", ann.Undo));
         actions.Children.Add(Kit.IconButton(Icons.Redo, "Redo (Ctrl+Y)", ann.Redo));
         actions.Children.Add(Kit.Separator());
-        actions.Children.Add(Kit.IconButton(Icons.DeleteOne, "Delete the selected drawing (Delete)", ann.DeleteSelected));
+        actions.Children.Add(Kit.IconButton(Icons.DeleteOne, "Delete the selected drawing, or drawings (Delete)", ann.DeleteSelected));
         actions.Children.Add(Kit.IconButton(Icons.Trash, "Erase all drawings", ann.ClearAll));
         actions.Children.Add(Kit.Separator());
         var hideBtn = Kit.GlyphButton("\uEA18", "", () => _ = HideDetailsAsync(), 15);
@@ -454,29 +1066,15 @@ internal sealed class ImageEditorWindow : Window
             "account numbers) in the picture and pixelates them. Each pixelated box can be moved, resized or deleted, and Ctrl+Z " +
             "takes them all back. The text is read on this PC; nothing is sent anywhere. It can miss things, so look over the rest.");
         actions.Children.Add(hideBtn);
-        if (standalone)
-        {
-            actions.Children.Add(Kit.Separator());
-            actions.Children.Add(Kit.GlyphButton("\uE713", "Settings", () => app.ShowSettings(), 15));
-        }
+        if (standalone) actions.Children.Add(Kit.GlyphButton("\uE713", "Settings", () => app.ShowSettings(), 15));
 
-        zoomText.MinWidth = 42; zoomText.TextAlignment = TextAlignment.Right;
-        Border zoomButton = null!;
-        zoomButton = Kit.Button(Kit.Row(zoomText, Kit.Chevron()), "Zoom level: click for a list (100% is actual size)", () => ZoomMenu(zoomButton));
-        wheelButton = Kit.IconButton(Icons.Wheel, "", () => SetWheelZoom(!S.WheelZoom));
-        var right = Kit.Row(
-            Kit.IconButton(Icons.Minus, "Zoom out (Ctrl+minus or Ctrl+wheel)", () => ZoomAt(viewZoom / 1.25)),
-            zoomButton,
-            Kit.IconButton(Icons.Plus, "Zoom in (Ctrl+plus or Ctrl+wheel)", () => ZoomAt(viewZoom * 1.25)),
-            Kit.IconButton(Icons.Fit, "Fit in the window (Ctrl+0)", FitZoom),
-            wheelButton);
+        var right = new StackPanel { Orientation = Orientation.Horizontal };
         if (!standalone)
         {
             var done = Kit.Button(Kit.Label("Done", 14), "Keep the changes (Ctrl+Enter)", Done);
             Accent(done);
             var cancel = Kit.Button(Kit.Label("Cancel", 14), "Leave without the changes (Esc)", () => { DialogResult = false; });
             cancel.Padding = new Thickness(12, 0, 12, 0);
-            right.Children.Add(Kit.Separator());
             right.Children.Add(done);
             right.Children.Add(cancel);
         }
@@ -542,6 +1140,14 @@ internal sealed class ImageEditorWindow : Window
 
         Loaded += (_, _) => FitZoom();
         PreviewKeyDown += OnKey;
+        // Pictures dragged in from Explorer, a browser or another app go on top, as pieces to move and resize.
+        AllowDrop = true;
+        DragOver += (_, e) =>
+        {
+            e.Effects = CanDrop(e.Data) ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Handled = true;
+        };
+        Drop += OnDrop;
         // The wheel zooms around the pointer when "Zoom with the mouse wheel" is on (Shift+wheel scrolls then); Ctrl+wheel always zooms.
         PreviewMouseWheel += (_, e) =>
         {
@@ -587,6 +1193,7 @@ internal sealed class ImageEditorWindow : Window
         {
             ann.SaveTo(s);
             app.SaveSoon();
+            app.CaptureTargetClosed(this);
         };
     }
 
@@ -602,6 +1209,278 @@ internal sealed class ImageEditorWindow : Window
         var b = Kit.IconButton(icon, tip, click);
         b.Margin = new Thickness(0, 1, 0, 1);
         return b;
+    }
+
+    // ------------------------------------------------------------------ copy & cut, paste, drop
+
+    /// <summary>Ctrl+C: the part Copy &amp; Cut selected, or the whole picture when there is none.</summary>
+    void CopyPart()
+    {
+        if (!ann.CopyArea()) Copy();
+    }
+
+    void CutPart()
+    {
+        if (!ann.CutArea()) Toast("Select a part first: Copy & Cut (S), then drag over it", 2.2);
+    }
+
+    void PastePicture()
+    {
+        if (canvasMode) ToggleCanvasBars();
+        if (!ann.Paste()) Toast("There's no picture on the clipboard", 1.8);
+    }
+
+    /// <summary>
+    /// The picture as shown, with the drawings on it, under an area; see-through outside <paramref name="shape"/>
+    /// (relative to the area's top-left) when there is one.
+    /// </summary>
+    BitmapSource? SnapshotArea(Rect r, Geometry? shape)
+    {
+        var pr = Annotator.PixelRect(r, 1);
+        if (!Annotator.Fit(Shown, ref pr)) return null;
+        var all = new RenderTargetBitmap(Shown.PixelWidth, Shown.PixelHeight, 96, 96, PixelFormats.Pbgra32);
+        using (ann.Quiet())
+        {
+            content.UpdateLayout();
+            all.Render(content);
+        }
+        var part = new CroppedBitmap(all, pr);
+        if (shape == null) return Plain(part);
+        var g = shape.Clone();
+        g.Transform = new TranslateTransform(r.X - pr.X, r.Y - pr.Y);
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            dc.PushClip(g);
+            dc.DrawImage(part, new Rect(0, 0, pr.Width, pr.Height));
+            dc.Pop();
+        }
+        var rtb = new RenderTargetBitmap(pr.Width, pr.Height, 96, 96, PixelFormats.Pbgra32);
+        rtb.Render(dv);
+        return Plain(rtb);
+    }
+
+    /// <summary>Cut: the picture is white under an area (inside <paramref name="shape"/>, when there is one).</summary>
+    (Action Undo, Action Redo)? WhitenArea(Rect r, Geometry? shape)
+    {
+        var pr = Annotator.PixelRect(r, 1);
+        if (!Annotator.Fit(src, ref pr)) return null;
+        FixCaptures();                  // floating captures become part of the picture, so the cut goes through them too
+        byte[]? mask = null;
+        if (shape != null)
+        {
+            var g = shape.Clone();
+            g.Transform = new TranslateTransform(r.X - pr.X, r.Y - pr.Y);
+            var dv = new DrawingVisual();
+            using (var dc = dv.RenderOpen()) dc.DrawGeometry(Brushes.Black, null, g);
+            var rtb = new RenderTargetBitmap(pr.Width, pr.Height, 96, 96, PixelFormats.Pbgra32);
+            rtb.Render(dv);
+            mask = new byte[pr.Width * pr.Height * 4];
+            rtb.CopyPixels(mask, pr.Width * 4, 0);
+        }
+        Action<byte[]> Whiten(int width) => px =>
+        {
+            for (int y = 0; y < pr.Height; y++)
+                for (int x = 0; x < pr.Width; x++)
+                {
+                    int a = mask == null ? 255 : mask[(y * pr.Width + x) * 4 + 3];
+                    if (a == 0) continue;
+                    int i = ((pr.Y + y) * width + pr.X + x) * 4;
+                    for (int c = 0; c < 3; c++) px[i + c] = (byte)(px[i + c] + (255 - px[i + c]) * a / 255);
+                    px[i + 3] = (byte)(px[i + 3] + (255 - px[i + 3]) * a / 255);
+                }
+        };
+        BitmapSource old = src, next = Plain(src, Whiten(src.PixelWidth));
+        BitmapSource? oldGray = gray, nextGray = gray != null ? Plain(gray, Whiten(gray.PixelWidth)) : null;
+        void Do() => SetPicture(next, nextGray);
+        void Undo() => SetPicture(old, oldGray);
+        Do();
+        return (Undo, Do);
+    }
+
+    static bool CanDrop(IDataObject d) =>
+        d.GetData(DataFormats.FileDrop) is string[] files ? files.Any(Joiner.IsPictureFile) : d.GetDataPresent(DataFormats.Bitmap) || d.GetDataPresent("PNG");
+
+    /// <summary>Pictures dropped on the editor go on top where they are dropped (in the middle when dropped beside it).</summary>
+    void OnDrop(object sender, DragEventArgs e)
+    {
+        e.Handled = true;
+        var pics = new List<BitmapSource>();
+        try
+        {
+            if (e.Data.GetData(DataFormats.FileDrop) is string[] files)
+            {
+                foreach (var f in files)
+                    if (Joiner.IsPictureFile(f) && Joiner.LoadFile(f) is { } pic) pics.Add(pic);
+            }
+            else if (e.Data.GetData("PNG") is MemoryStream png)
+            {
+                var dec = BitmapDecoder.Create(png, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                pics.Add(Plain(dec.Frames[0]));
+            }
+            else if (e.Data.GetData(DataFormats.Bitmap) is BitmapSource b) pics.Add(Plain(b));
+        }
+        catch (Exception ex) { Log.Error("editor drop", ex); }
+        Activate();
+        if (pics.Count == 0) { Toast("Only pictures can be dropped here (PNG, JPEG, BMP, GIF, TIFF, WebP)", 2.6); return; }
+        if (canvasMode) ToggleCanvasBars();
+        var at = e.GetPosition(content);
+        if (at.X < 0 || at.Y < 0 || at.X > content.ActualWidth || at.Y > content.ActualHeight)
+            at = viewer.TranslatePoint(new Point(viewer.ViewportWidth / 2, viewer.ViewportHeight / 2), content);
+        foreach (var pic in pics)
+        {
+            ann.AddPicture(pic, at);
+            at.Offset(20 / viewZoom, 20 / viewZoom);
+        }
+        if (pics.Count > 1) Toast($"Added {pics.Count} pictures: drag them where you want them", 2.4);
+    }
+
+    // ------------------------------------------------------------------ canvas mode: grab bars on the picture's edges
+
+    void ToggleCanvasBars()
+    {
+        canvasMode = !canvasMode;
+        Kit.SetSelected(canvasButton, canvasMode);
+        if (canvasMode)
+        {
+            ann.CommitText();
+            ann.ClosePopup();
+            for (int i = 0; i < 4; i++) canvasBars[i] ??= CanvasBar(i);
+            front.Visibility = behind.Visibility = Visibility.Visible;
+            FitZoom();
+            PlaceCanvasBars();
+            Toast("Drag a bar outward to add space on that side (Shift: on the opposite side too). Click Canvas again or Esc when done.", 4);
+        }
+        else
+        {
+            dragSide = -1;
+            Array.Clear(grow);
+            front.Visibility = behind.Visibility = Visibility.Collapsed;
+            FitZoom();
+        }
+    }
+
+    Border CanvasBar(int side)
+    {
+        bool across = side is 0 or 3;
+        var bar = new Border
+        {
+            Background = Brushes.White, BorderBrush = new SolidColorBrush(Color.FromRgb(0x2F, 0x6F, 0xE0)),
+            Cursor = across ? Cursors.SizeNS : Cursors.SizeWE,
+            ToolTip = "Drag outward to make the canvas bigger on this side (Shift: on the opposite side too)",
+        };
+        bar.MouseLeftButtonDown += (_, e) =>
+        {
+            dragSide = side;
+            dragFrom = e.GetPosition(stageGrid);
+            Array.Clear(grow);
+            bar.CaptureMouse();
+            e.Handled = true;
+        };
+        bar.MouseMove += (_, e) =>
+        {
+            if (dragSide != side || !bar.IsMouseCaptured) return;
+            var p = e.GetPosition(stageGrid);
+            double d = side switch { 0 => dragFrom.Y - p.Y, 1 => dragFrom.X - p.X, 2 => p.X - dragFrom.X, _ => p.Y - dragFrom.Y };
+            bool both = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+            int now = across ? src.PixelHeight : src.PixelWidth;
+            int most = (16000 - now) / (both ? 2 : 1);
+            int v = (int)Math.Clamp(Math.Round(d), 0, Math.Max(0, most));
+            Array.Clear(grow);
+            grow[side] = v;
+            if (both) grow[3 - side] = v;
+            ShowGrowth();
+            e.Handled = true;
+        };
+        bar.MouseLeftButtonUp += (_, e) =>
+        {
+            if (dragSide != side) return;
+            e.Handled = true;
+            int t = grow[0], l = grow[1], r = grow[2], b = grow[3];
+            dragSide = -1;
+            Array.Clear(grow);
+            bar.ReleaseMouseCapture();
+            ShowGrowth();
+            if (t + l + r + b > 0) AddCanvas(l, t, r, b, CanvasFillColor());
+        };
+        bar.LostMouseCapture += (_, _) =>
+        {
+            if (dragSide != side) return;
+            dragSide = -1;
+            Array.Clear(grow);
+            ShowGrowth();
+        };
+        front.Children.Add(bar);
+        return bar;
+    }
+
+    /// <summary>The bars in the middle of each side, just beyond the edge (beyond the new edge while one is dragged), the same size on screen at any zoom.</summary>
+    void PlaceCanvasBars()
+    {
+        if (!canvasMode) return;
+        double z = viewZoom, len = 56 / z, thick = 9 / z, gap = 7 / z;
+        double w = src.PixelWidth, h = src.PixelHeight;
+        double left = -grow[1], top = -grow[0], right = w + grow[2], bottom = h + grow[3];
+        double cx = (left + right) / 2, cy = (top + bottom) / 2;
+        for (int i = 0; i < 4; i++)
+        {
+            var bar = canvasBars[i];
+            if (bar == null) continue;
+            bool across = i is 0 or 3;
+            bar.Width = across ? len : thick;
+            bar.Height = across ? thick : len;
+            bar.CornerRadius = new CornerRadius(thick / 2);
+            bar.BorderThickness = new Thickness(1.5 / z);
+            Canvas.SetLeft(bar, i switch { 1 => left - gap - thick, 2 => right + gap, _ => cx - len / 2 });
+            Canvas.SetTop(bar, i switch { 0 => top - gap - thick, 3 => bottom + gap, _ => cy - len / 2 });
+        }
+    }
+
+    /// <summary>While a bar is dragged: the new space in its color, its edge, and the size it makes.</summary>
+    void ShowGrowth()
+    {
+        bool any = grow.Any(v => v > 0);
+        double z = viewZoom;
+        if (!any)
+        {
+            if (growFill != null) growFill.Visibility = Visibility.Collapsed;
+            if (growEdge != null) growEdge.Visibility = Visibility.Collapsed;
+            if (growLabel != null) growLabel.Visibility = Visibility.Collapsed;
+            PlaceCanvasBars();
+            return;
+        }
+        if (growFill == null)
+        {
+            growFill = new System.Windows.Shapes.Rectangle();
+            behind.Children.Add(growFill);
+            growEdge = new System.Windows.Shapes.Rectangle { Stroke = new SolidColorBrush(Color.FromRgb(0x2F, 0x6F, 0xE0)), IsHitTestVisible = false };
+            front.Children.Insert(0, growEdge);
+            growLabel = new Border
+            {
+                Background = Kit.BarBrush, CornerRadius = new CornerRadius(6), Padding = new Thickness(8, 3, 8, 3), IsHitTestVisible = false,
+                Child = Kit.Label("", 13),
+            };
+            front.Children.Add(growLabel);
+        }
+        double w = src.PixelWidth + grow[1] + grow[2], h = src.PixelHeight + grow[0] + grow[3];
+        growFill.Fill = new SolidColorBrush(CanvasFillColor());
+        foreach (var r in new[] { growFill, growEdge! })
+        {
+            r.Width = w;
+            r.Height = h;
+            Canvas.SetLeft(r, -grow[1]);
+            Canvas.SetTop(r, -grow[0]);
+            r.Visibility = Visibility.Visible;
+        }
+        growEdge!.StrokeThickness = 1.5 / z;
+        growEdge.StrokeDashArray = new DoubleCollection { 4, 3 };
+        ((TextBlock)growLabel!.Child).Text = $"{w:0} × {h:0} px";
+        growLabel.LayoutTransform = new ScaleTransform(1 / z, 1 / z);
+        growLabel.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        Canvas.SetLeft(growLabel, -grow[1] + w / 2 - growLabel.DesiredSize.Width / 2);
+        Canvas.SetTop(growLabel, -grow[0] + h / 2 - growLabel.DesiredSize.Height / 2);
+        growLabel.Visibility = Visibility.Visible;
+        PlaceCanvasBars();
     }
 
     void ActualSize() => ZoomAt(1 / VisualTreeHelper.GetDpi(this).DpiScaleX);
@@ -662,7 +1541,7 @@ internal sealed class ImageEditorWindow : Window
         (DrawTool.Select, "_Select and move", "V"), (DrawTool.Pen, "_Pen", "P"), (DrawTool.Highlighter, "_Highlighter", "H"),
         (DrawTool.Line, "_Line", "L"), (DrawTool.Arrow, "_Arrow", "A"), (DrawTool.Rectangle, "_Rectangle", "R"),
         (DrawTool.Ellipse, "_Ellipse", "O"), (DrawTool.Text, "_Text", "T"), (DrawTool.Bubble, "Speech _bubble", "B"),
-        (DrawTool.Counter, "_Counter", "N"), (DrawTool.Pixelate, "Pi_xelate", "X"), (DrawTool.Cutout, "Copy a _part", "M"),
+        (DrawTool.Counter, "_Counter", "N"), (DrawTool.Pixelate, "Pi_xelate", "X"), (DrawTool.CopyCut, "Cop_y & cut", "S"),
         (DrawTool.Eraser, "Eras_er", "E"),
     };
 
@@ -670,8 +1549,8 @@ internal sealed class ImageEditorWindow : Window
     {
         [DrawTool.Select] = Icons.Select, [DrawTool.Pen] = Icons.Pen, [DrawTool.Highlighter] = Icons.Highlighter, [DrawTool.Line] = Icons.Line,
         [DrawTool.Arrow] = Icons.Arrow, [DrawTool.Rectangle] = Icons.Rectangle, [DrawTool.Ellipse] = Icons.Ellipse, [DrawTool.Text] = Icons.Text,
-        [DrawTool.Bubble] = Icons.Bubble, [DrawTool.Counter] = Icons.Counter, [DrawTool.Pixelate] = Icons.Pixelate, [DrawTool.Cutout] = Icons.Cutout,
-        [DrawTool.Eraser] = Icons.Eraser,
+        [DrawTool.Bubble] = Icons.Bubble, [DrawTool.Counter] = Icons.Counter, [DrawTool.Pixelate] = Icons.Pixelate,
+        [DrawTool.Eraser] = Icons.Eraser, [DrawTool.CopyCut] = Icons.CopyCut,
     };
 
     Menu BuildMenu()
@@ -700,12 +1579,23 @@ internal sealed class ImageEditorWindow : Window
 
         var delete = Item("_Delete the selected drawing", "Delete", ann.DeleteSelected, Icons.DeleteOne);
         var eraseAll = Item("_Erase all drawings", null, ann.ClearAll, Icons.Trash);
+        var cut = Item("Cu_t the selected part", "Ctrl+X", CutPart, Icons.Scissors);
+        var copy = Item("_Copy", "Ctrl+C", CopyPart, Icons.Copy);
+        var selectAll = Item("Select _all drawings", "Ctrl+A", ann.SelectAll, Icons.Select);
         var edit = MenuHead("_Edit",
             Item("_Undo", "Ctrl+Z", ann.Undo, Icons.Undo),
             Item("_Redo", "Ctrl+Y", ann.Redo, Icons.Redo),
-            new Separator(), delete, eraseAll,
+            new Separator(), cut, copy, Item("_Paste", "Ctrl+V", PastePicture, Icons.Paste),
+            new Separator(), selectAll, delete, eraseAll,
             new Separator(), Item("_Hide personal details (emails, phone numbers)", "Ctrl+H", () => _ = HideDetailsAsync()));
-        edit.SubmenuOpened += (_, _) => { delete.IsEnabled = ann.HasSelection; eraseAll.IsEnabled = ann.HasDrawings; };
+        edit.SubmenuOpened += (_, _) =>
+        {
+            cut.IsEnabled = ann.HasArea;
+            copy.Header = ann.HasArea ? "_Copy the selected part" : "_Copy the whole picture";
+            delete.Header = ann.HasSelection ? "_Delete the selection" : "_Delete the selected drawing";
+            delete.IsEnabled = ann.HasSelection;
+            selectAll.IsEnabled = eraseAll.IsEnabled = ann.HasDrawings;
+        };
 
         var tools = MenuHead("_Tools");
         // The tool in use has its icon on the same blue as its button in the tool strip.
@@ -731,15 +1621,25 @@ internal sealed class ImageEditorWindow : Window
             Item("Turn _left", null, () => Turn(false), Icons.RotateLeft),
             Item("Turn _right", null, () => Turn(true), Icons.RotateRight),
             Item("Re_size…", null, () => ResizeMenu(resizeButton!), Icons.Resize),
-            Item("Ca_nvas size…", null, () => CanvasMenu(canvasButton!), Icons.Canvas),
+            canvasItem = Item("Canvas: _drag its edges", null, ToggleCanvasBars, Icons.Canvas),
+            Item("Ca_nvas size…", null, () => CanvasMenu(canvasButton!)),
+            fitItem = Item("_Fit the canvas to the captures", null, FitCanvasToContent),
             new Separator(),
             Item("_Invert colors", null, Invert, Icons.Invert),
             grayItem = Item("_Grayscale", null, ToggleGrayscale, Icons.Grayscale));
         // While the picture is grayscale its icon sits on blue (as the tool in use does in the Tools menu) and it says so.
+        if (standalone)
+        {
+            picture.Items.Add(new Separator());
+            picture.Items.Add(Item("_Add another capture…", null, AddCapture));
+        }
         var grayMark = new Border { Child = (UIElement)grayItem.Icon, CornerRadius = new CornerRadius(4), Padding = new Thickness(2), Margin = new Thickness(-2) };
         grayItem.Icon = grayMark;
+        canvasItem.IsCheckable = true;
         picture.SubmenuOpened += (_, _) =>
         {
+            canvasItem.IsChecked = canvasMode;
+            fitItem.Visibility = floating && ann.Captures().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             grayMark.Background = gray != null ? Kit.SelectedBrush : null;
             grayItem.Header = gray != null ? "_Grayscale is on: click for the colors" : "_Grayscale";
         };
@@ -822,8 +1722,16 @@ internal sealed class ImageEditorWindow : Window
         bool ctrl = (mods & ModifierKeys.Control) != 0, shift = (mods & ModifierKeys.Shift) != 0;
         Action? a = key switch
         {
-            Key.Escape => () => { if (!ann.Escape()) { if (standalone) Close(); else DialogResult = false; } },
-            Key.C when ctrl && !shift => Copy,
+            Key.Escape => () =>
+            {
+                if (ann.Escape()) return;
+                if (canvasMode) ToggleCanvasBars();
+                else if (standalone) Close();
+                else DialogResult = false;
+            },
+            Key.C when ctrl && !shift => CopyPart,
+            Key.X when ctrl && !shift => CutPart,
+            Key.V when ctrl && !shift => PastePicture,
             Key.S when ctrl && standalone => () => _ = SaveAsync(shift),
             Key.P when ctrl => Print,
             Key.H when ctrl && !shift => () => _ = HideDetailsAsync(),
@@ -860,7 +1768,8 @@ internal sealed class ImageEditorWindow : Window
     {
         double dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
         double fit = Math.Min((viewer.ActualWidth - 50) / src.PixelWidth, (viewer.ActualHeight - 50) / src.PixelHeight);
-        SetZoom(Math.Min(1 / dpi, fit));
+        // With the canvas bars out, small enough to leave room around it to drag them into.
+        SetZoom(canvasMode ? Math.Min(1 / dpi, fit * 0.62) : Math.Min(1 / dpi, fit));
     }
 
     void SetZoom(double z)
@@ -871,6 +1780,7 @@ internal sealed class ImageEditorWindow : Window
         zoomText.Text = $"{viewZoom * k * 100:0}%";
         RenderOptions.SetBitmapScalingMode(img, viewZoom * k >= 2 ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
         ann.RefreshAttributes();
+        if (canvasMode) PlaceCanvasBars();
     }
 
     bool hiding;
@@ -886,7 +1796,7 @@ internal sealed class ImageEditorWindow : Window
         Toast("Looking for email addresses and phone numbers…", 30);
         try
         {
-            var found = await PersonalDetails.FindAsync(Shown);
+            var found = await PersonalDetails.FindAsync(Under());
             if (found == null) { Toast("Windows has no text-recognition language installed (Settings › Time & language › Language).", 4); return; }
             int n = ann.AddPixelAreas(found.Select(f => f.Area));
             Toast(n == 0 ? "No email addresses or phone numbers found. Use Pixelate (X) for anything else private."
@@ -938,12 +1848,14 @@ internal sealed class ImageEditorWindow : Window
     {
         src = color;
         gray = grayCopy;
+        under = null;
         img.Source = Shown;
         content.Width = color.PixelWidth;
         content.Height = color.PixelHeight;
         content.UpdateLayout();
         ann.Refresh();
         Kit.SetSelected(grayButton, gray != null);
+        if (canvasMode) PlaceCanvasBars();
     }
 
     /// <summary>A plain copy of a picture (32-bit, 96 dpi), changed by <paramref name="change"/> on the way.</summary>
@@ -1010,10 +1922,11 @@ internal sealed class ImageEditorWindow : Window
         FitZoom();
     }
 
-    /// <summary>Changes the picture's colors (the drawings keep theirs).</summary>
+    /// <summary>Changes the picture's colors (the drawings keep theirs; floating captures become part of the picture first).</summary>
     void Recolor(Action<byte[]> change, string message)
     {
         ann.CommitText();
+        if (FixCaptures()) message += "  ·  the captures are part of the picture now";
         BitmapSource old = src, next = Plain(src, change);
         BitmapSource? oldGray = gray, nextGray = gray != null ? Plain(gray, change) : null;
         void Do() => SetPicture(next, nextGray);
@@ -1044,13 +1957,143 @@ internal sealed class ImageEditorWindow : Window
     void ToggleGrayscale()
     {
         ann.CommitText();
+        bool fixedCaptures = FixCaptures();
         BitmapSource color = src;
         BitmapSource? before = gray, after = gray == null ? Plain(src, GrayPixels) : null;
         void Do() => SetPicture(color, after);
         void Undo() => SetPicture(color, before);
         Do();
         ann.PushOp(Undo, Do);
-        Toast(after != null ? "Grayscale  ·  click Grayscale again for the colors" : "The colors are back", 1.8);
+        Toast((after != null ? "Grayscale  ·  click Grayscale again for the colors" : "The colors are back") +
+              (fixedCaptures ? "  ·  the captures are part of the picture now (Ctrl+Z twice floats them again)" : ""), fixedCaptures ? 3.2 : 1.8);
+    }
+
+    // ------------------------------------------------------------------ floating captures (after Add capture)
+
+    /// <summary>
+    /// The picture with the floating captures on it (not the drawings): what pixelate, Hide details and the outline colors
+    /// look at. Just the picture while nothing floats.
+    /// </summary>
+    BitmapSource Under()
+    {
+        var pic = flattening ?? Shown;
+        if (!floating || ann.Captures().Count == 0) return pic;
+        if (under != null && ReferenceEquals(underOf, pic)) return under;
+        var rtb = new RenderTargetBitmap(pic.PixelWidth, pic.PixelHeight, 96, 96, PixelFormats.Pbgra32);
+        using (ann.OnlyCaptures())
+        {
+            content.UpdateLayout();
+            rtb.Render(content);
+        }
+        under = Plain(rtb);
+        underOf = pic;
+        return under;
+    }
+
+    /// <summary>
+    /// The floating captures become part of the picture, before a change to the picture's own pixels (cut, invert,
+    /// grayscale). One undo step, which floats them again. False when none float.
+    /// </summary>
+    bool FixCaptures()
+    {
+        var caps = ann.Captures();
+        if (caps.Count == 0) return false;
+        var rtb = new RenderTargetBitmap(src.PixelWidth, src.PixelHeight, 96, 96, PixelFormats.Pbgra32);
+        img.Source = src;               // on the color picture, while Grayscale is on too
+        using (ann.OnlyCaptures())
+        {
+            content.UpdateLayout();
+            rtb.Render(content);
+        }
+        img.Source = Shown;
+        BitmapSource old = src, next = Plain(rtb);
+        BitmapSource? oldGray = gray, nextGray = gray != null ? Plain(next, GrayPixels) : null;
+        var order = new System.Collections.Generic.List<(CutMark c, int at)>();
+        void Do()
+        {
+            order.Clear();
+            for (int i = caps.Count - 1; i >= 0; i--) order.Insert(0, (caps[i], ann.RemoveCapture(caps[i])));   // top first, so each keeps its place
+            SetPicture(next, nextGray);
+        }
+        void Undo()
+        {
+            SetPicture(old, oldGray);
+            foreach (var (c, at) in order) ann.AddCapture(c, at);
+        }
+        Do();
+        ann.PushOp(Undo, Do);
+        return true;
+    }
+
+    /// <summary>A capture was dropped (or resized) past the edge: the canvas grows to keep every capture on it.</summary>
+    void OnCaptureMoved()
+    {
+        under = null;
+        var box = Rect.Empty;
+        foreach (var c in ann.Captures()) box.Union(c.Bounds);
+        if (box.IsEmpty) return;
+        int l = (int)Math.Ceiling(Math.Max(0, -box.Left)), t = (int)Math.Ceiling(Math.Max(0, -box.Top));
+        int r = (int)Math.Ceiling(Math.Max(0, box.Right - src.PixelWidth)), b = (int)Math.Ceiling(Math.Max(0, box.Bottom - src.PixelHeight));
+        if (l + t + r + b == 0) return;
+        if (src.PixelWidth + l + r > 16000 || src.PixelHeight + t + b > 16000) { Toast("The canvas can't grow past 16000 pixels; part of that capture is off it", 3); return; }
+        var keep = ann.SelectedMark;
+        AddCanvas(l, t, r, b, floatFill);
+        if (keep != null) ann.SelectOnly(keep);
+    }
+
+    /// <summary>Fit the canvas: just big enough for the captures and the drawings, cropped or grown. Undo puts it back.</summary>
+    void FitCanvasToContent()
+    {
+        var was = ann.SelectedMark;
+        ann.CommitText();
+        var box = ann.ContentBounds();
+        if (box.IsEmpty) return;
+        int x0 = (int)Math.Floor(box.Left), y0 = (int)Math.Floor(box.Top), x1 = (int)Math.Ceiling(box.Right), y1 = (int)Math.Ceiling(box.Bottom);
+        int W = src.PixelWidth, H = src.PixelHeight;
+        if (x0 == 0 && y0 == 0 && x1 == W && y1 == H) { Toast("The canvas fits already", 1.4); return; }
+        if (x1 - x0 > 16000 || y1 - y0 > 16000) { Toast("That would make the canvas bigger than 16000 pixels", 2.4); return; }
+        int l = Math.Max(0, -x0), t = Math.Max(0, -y0), r = Math.Max(0, x1 - W), b = Math.Max(0, y1 - H);
+        var fill = floating ? floatFill : CanvasFillColor();
+        byte lum = Luma(fill.R, fill.G, fill.B);
+        var keep = new Int32Rect(x0 + l, y0 + t, x1 - x0, y1 - y0);
+        BitmapSource Fit(BitmapSource p, Color f) => Plain(new CroppedBitmap(l + t + r + b > 0 ? Grown(p, l, t, r, b, f) : p, keep));
+        BitmapSource old = src, next = Fit(src, fill);
+        BitmapSource? oldGray = gray, nextGray = gray != null ? Fit(gray, Color.FromRgb(lum, lum, lum)) : null;
+        var by = new Vector(-x0, -y0);
+        void Do() { SetPicture(next, nextGray); ann.ShiftAll(by); }
+        void Undo() { SetPicture(old, oldGray); ann.ShiftAll(-by); }
+        Do();
+        ann.PushOp(Undo, Do);
+        FitZoom();
+        if (was != null) ann.SelectOnly(was);
+        Toast($"The canvas fits the captures and drawings: {next.PixelWidth} × {next.PixelHeight} pixels  (Ctrl+Z undoes it)", 2.6);
+    }
+
+    /// <summary>
+    /// Opened from the save menu with Each capture floats: every capture a picture of its own on the canvas, where it was
+    /// (bottom one first), as after Add capture here.
+    /// </summary>
+    public void FloatPieces(IReadOnlyList<(BitmapSource Picture, Rect At)> pieces, Color fill)
+    {
+        foreach (var (pic, at) in pieces) ann.AddCapture(ann.NewCapture(pic, at));
+        floating = true;
+        floatFill = fill;
+        captureCount = pieces.Count;
+        ContentRendered += (_, _) =>
+        {
+            ann.SetTool(DrawTool.Select, false);        // ready to move them
+            Toast("Each capture floats: drag one anywhere, or a corner to resize it", 3);
+        };
+    }
+
+    /// <summary>An empty canvas in one color.</summary>
+    internal static BitmapSource Blank(int w, int h, Color fill)
+    {
+        var px = new byte[w * 4 * h];
+        for (int i = 0; i < px.Length; i += 4) { px[i] = fill.B; px[i + 1] = fill.G; px[i + 2] = fill.R; px[i + 3] = 255; }
+        var bmp = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, px, w * 4);
+        bmp.Freeze();
+        return bmp;
     }
 
     /// <summary>The picture on a bigger canvas: <paramref name="l"/>, <paramref name="t"/>, <paramref name="r"/> and <paramref name="b"/> pixels more at the sides, in <paramref name="fill"/>.</summary>
@@ -1088,6 +2131,13 @@ internal sealed class ImageEditorWindow : Window
     static int canvasUnit;              // 0 pixels, 1 inches, 2 centimeters
     static bool canvasSame = true;      // the same on every side
     static int canvasFill;              // 0 white, 1 black, 2 the drawing color
+
+    /// <summary>The new space's color, as last chosen in Canvas size (white unless changed).</summary>
+    Color CanvasFillColor()
+    {
+        var c = ann.Color;
+        return canvasFill switch { 1 => Colors.Black, 2 => Color.FromRgb(c.R, c.G, c.B), _ => Colors.White };
+    }
 
     static double PerUnit(int u) => u switch { 1 => 96, 2 => 96 / 2.54, _ => 1 };
     static string InUnit(double px, int u) => u == 0 ? Math.Round(px).ToString(CultureInfo.InvariantCulture) : (px / PerUnit(u)).ToString("0.##", CultureInfo.InvariantCulture);
@@ -1161,10 +2211,8 @@ internal sealed class ImageEditorWindow : Window
             int w = w0 + p[1] + p[2], h = h0 + p[0] + p[3];
             if (w > 16000 || h > 16000) { Toast("That's too big: 16000 pixels at most each way", 2); return; }
             if (p.All(v => v == 0)) { Toast("Type how much space to add on at least one side", 2); return; }
-            var c = ann.Color;
-            var fill = canvasFill switch { 1 => Colors.Black, 2 => Color.FromRgb(c.R, c.G, c.B), _ => Colors.White };
             ann.ClosePopup();
-            AddCanvas(p[1], p[0], p[2], p[3], fill);
+            AddCanvas(p[1], p[0], p[2], p[3], CanvasFillColor());
         }
         foreach (var b in boxes)
             b.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; Apply(); } else if (e.Key == Key.Escape) { e.Handled = true; ann.ClosePopup(); } };
@@ -1363,6 +2411,93 @@ internal sealed class ImageEditorWindow : Window
     // ------------------------------------------------------------------ done, copy, save
 
     /// <summary>The "Draw on it" dialog: hands the changed picture back.</summary>
+    public int CaptureCount => captureCount;
+
+    /// <summary>Add another capture: this window steps aside until it is taken (or the bar's Back).</summary>
+    public void AddCapture()
+    {
+        if (!standalone || saving || !IsVisible) return;
+        ann.CommitText();
+        Hide();
+        app.BeginAddCapture(this);
+    }
+
+    public void ComeBack()
+    {
+        Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+    }
+
+    /// <summary>
+    /// A capture taken after Add capture. From then on every capture floats on the canvas, a picture of its own to drag
+    /// anywhere or resize (the picture so far becomes the first one, where it was; the drawings stay where they are, over
+    /// the captures). The new one comes in to the right of the others or below them, as Settings › Capture › Adding
+    /// captures says, and the canvas grows to take it. Ctrl+Z takes it out again.
+    /// </summary>
+    public void Append(BitmapSource picture)
+    {
+        try
+        {
+            ann.CommitText();
+            if (canvasMode) ToggleCanvasBars();
+            var st = JoinStyle.From(S, false) with { Numbers = false };
+            var caps = ann.Captures();
+            int w0 = src.PixelWidth, h0 = src.PixelHeight;
+            CutMark? first = null;
+            Rect box;
+            var fill = caps.Count == 0 ? st.Fill ?? Colors.White : floatFill;
+            if (caps.Count == 0)
+            {
+                box = new Rect(0, 0, w0, h0);
+                first = ann.NewCapture(Plain(Shown), box);
+            }
+            else
+            {
+                box = Rect.Empty;
+                foreach (var c in caps) box.Union(c.Frame ?? c.Bounds);
+            }
+            var place = Joiner.Beside(box, picture.PixelWidth, picture.PixelHeight, st);
+            var piece = ann.NewCapture(picture, place);
+            int W = Math.Max(w0, (int)Math.Ceiling(place.Right)), H = Math.Max(h0, (int)Math.Ceiling(place.Bottom));
+            if (W > 16000 || H > 16000) throw new InvalidOperationException("the canvas would be bigger than 16000 pixels");
+            BitmapSource oldSrc = src, next = first != null ? Blank(W, H, fill) : Grown(src, 0, 0, W - w0, H - h0, fill);
+            byte y = Luma(fill.R, fill.G, fill.B);
+            BitmapSource? oldGray = gray, nextGray = first == null && gray != null ? Grown(gray, 0, 0, W - w0, H - h0, Color.FromRgb(y, y, y)) : null;
+            void Do()
+            {
+                SetPicture(next, nextGray);
+                if (first != null) ann.AddCapture(first);
+                ann.AddCapture(piece);
+                captureCount++;
+            }
+            void Undo()
+            {
+                ann.RemoveCapture(piece);
+                if (first != null) ann.RemoveCapture(first);
+                SetPicture(oldSrc, oldGray);
+                captureCount--;
+            }
+            Do();
+            ann.PushOp(Undo, Do);
+            floating = true;
+            floatFill = fill;
+            ann.SetTool(DrawTool.Select, false);
+            ann.SelectOnly(piece);
+            ComeBack();
+            Dispatcher.BeginInvoke(FitZoom, DispatcherPriority.Loaded);
+            Toast(first != null
+                ? "Added. Each capture floats now: drag one anywhere, or a corner to resize it. Ctrl+Z takes it out."
+                : "Added: drag it where you want it  (Ctrl+Z takes it out)", first != null ? 4 : 2.4);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("editor add capture", ex);
+            ComeBack();
+            Toast("Couldn't add it: " + ex.Message, 3);
+        }
+    }
+
     void Done()
     {
         if (standalone) return;

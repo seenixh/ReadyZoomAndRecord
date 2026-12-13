@@ -263,6 +263,40 @@ internal static class Output
         return false;
     }
 
+    /// <summary>
+    /// A picture with see-through parts (a part cut out with an ellipse or freehand outline) on the clipboard: as PNG for
+    /// the apps that keep it see-through, and on white for the rest.
+    /// </summary>
+    public static bool CopyPicture(BitmapSource bmp)
+    {
+        try
+        {
+            var dv = new DrawingVisual();
+            using (var dc = dv.RenderOpen())
+            {
+                dc.DrawRectangle(Brushes.White, null, new Rect(0, 0, bmp.PixelWidth, bmp.PixelHeight));
+                dc.DrawImage(bmp, new Rect(0, 0, bmp.PixelWidth, bmp.PixelHeight));
+            }
+            var white = new RenderTargetBitmap(bmp.PixelWidth, bmp.PixelHeight, 96, 96, PixelFormats.Pbgra32);
+            white.Render(dv);
+            white.Freeze();
+            var png = new MemoryStream();
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(bmp));
+            enc.Save(png);
+            var data = new DataObject();
+            data.SetImage(white);
+            data.SetData("PNG", png, false);
+            for (int i = 0; i < 4; i++)
+            {
+                try { Clipboard.SetDataObject(data, true); return true; }
+                catch (Exception ex) { if (i == 3) Log.Error("clipboard", ex); System.Threading.Thread.Sleep(60); }
+            }
+        }
+        catch (Exception ex) { Log.Error("clipboard picture", ex); }
+        return false;
+    }
+
     public static bool CopyText(string text)
     {
         for (int i = 0; i < 4; i++)

@@ -19,7 +19,7 @@ internal sealed class App : Application
     public const string MessageWindowTitle = "ReadyZoomAndRecord.Messages.v1";
     const int HK_STILL = 1, HK_LIVE = 2, HK_LENS = 3, HK_IN = 4, HK_OUT = 5, HK_ESC = 6,
               HK_REGION = 7, HK_FULL = 8, HK_WINDOW = 9, HK_SCROLL = 10, HK_RECORD = 11, HK_DRAW = 12, HK_MENU = 13,
-              HK_LAST = 14, HK_LIST = 15, HK_WEB = 16, HK_REC_WINDOW = 17, HK_REC_SCREEN = 18;
+              HK_LAST = 14, HK_LIST = 15, HK_WEB = 16, HK_REC_WINDOW = 17, HK_REC_SCREEN = 18, HK_ADD = 19;
 
     public AppSettings Settings { get; private set; } = AppSettings.Load();
     public ImageSource? WindowIcon { get; private set; }
@@ -216,7 +216,7 @@ internal sealed class App : Application
     /// a recording waiting to be saved) and nobody at the keyboard or mouse for a few minutes. Restarting then loses nothing.
     /// </summary>
     bool QuietMoment() =>
-        !Exiting && !busy && recorder == null && LiveZoom.Active == null
+        !Exiting && !busy && recorder == null && LiveZoom.Active == null && addingTo == null
         && !Windows.OfType<Window>().Any(w => w.IsVisible)
         && Native.IdleTime() >= TimeSpan.FromSeconds(Updates.Quick ? 5 : 180);
 
@@ -359,6 +359,7 @@ internal sealed class App : Application
             Reg(HK_REC_SCREEN, nameof(s.HotkeyRecordScreen), "screen recording", s.HotkeyRecordScreen, false, () => ToggleRecording(RecordKind.Screen));
             Reg(HK_DRAW, nameof(s.HotkeyDraw), "draw on screen", s.HotkeyDraw, false, ToggleDraw);
             Reg(HK_MENU, nameof(s.HotkeyCaptureMenu), "the capture menu", s.HotkeyCaptureMenu, false, ShowCaptureMenu);
+            Reg(HK_ADD, nameof(s.HotkeyAddCapture), "add capture", s.HotkeyAddCapture, false, AddCaptureKey);
         }
         UpdateEscHotkey();
         tray?.Refresh();
@@ -502,17 +503,19 @@ internal sealed class App : Application
 
     public void ShowCaptureMenu() => TrayMenu.Toggle(this);
 
-    /// <summary>Runs one capture at a time, after the optional delay, and reports failures.</summary>
-    async void RunCapture(Func<Task> body)
+    /// <summary>Runs one capture at a time, after the optional delay (Settings, or <paramref name="delay"/>), and reports failures.</summary>
+    async void RunCapture(Func<Task> body, int? delay = null)
     {
         if (busy) return;
         busy = true;
+        addBar?.Hide();                     // out of the way of the selection; back if no picture is taken
         try
         {
-            if (Settings.CaptureDelay > 0)
+            int wait = delay ?? Settings.CaptureDelay;
+            if (wait > 0)
             {
                 var m = Monitors.FromCursor();
-                for (int n = Settings.CaptureDelay; n > 0; n--)
+                for (int n = wait; n > 0; n--)
                 {
                     osd?.ShowMessage(n.ToString(), "Capturing…", m, 1.2);
                     await Task.Delay(1000);
@@ -527,7 +530,114 @@ internal sealed class App : Application
             Log.Error("capture", ex);
             tray?.ShowTip("Capture didn't work", ex.Message);
         }
-        finally { busy = false; }
+        finally
+        {
+            busy = false;
+            if (addingTo != null) addBar?.Show();
+        }
+    }
+
+    // A save menu or editor waiting for another capture (its Add capture button): the next picture, taken from the bar
+    // at the top of the screen, a shortcut or the tray menu, is added to it instead of opening a menu of its own.
+    ICaptureTarget? addingTo;
+    AddCaptureBar? addBar;
+
+    /// <summary>How many captures the waiting save menu or editor holds, or null when none is waiting.</summary>
+    public int? AddingCount => addingTo?.CaptureCount;
+
+    public void BeginAddCapture(ICaptureTarget w)
+    {
+        if (recordingTo != null) CancelAddRecording();
+        if (addingTo != null && addingTo != w) addingTo.ComeBack();
+        addingTo = w;
+        addBar?.Close();
+        addBar = new AddCaptureBar(this, w.CaptureCount);
+        addBar.Show();
+    }
+
+    /// <summary>The bar's Back (or the tray menu's, or the Add capture shortcut): the window comes back as it was.</summary>
+    public void CancelAddCapture()
+    {
+        var w = addingTo;
+        EndAddCapture();
+        w?.ComeBack();
+    }
+
+    public void CaptureTargetClosed(ICaptureTarget w)
+    {
+        if (addingTo == w) EndAddCapture();
+    }
+
+    /// <summary>Pictures from a file or the clipboard (the bar's More menu) for the waiting window.</summary>
+    public void AddPictures(IReadOnlyList<BitmapSource> pictures)
+    {
+        if (addingTo is not { } target || pictures.Count == 0) return;
+        EndAddCapture();
+        foreach (var p in pictures) target.Append(p);
+    }
+
+    /// <summary>
+    /// The Add capture shortcut: while adding, back to the window without one; otherwise starts adding to the save menu or
+    /// editor in front (or the last one opened).
+    /// </summary>
+    void AddCaptureKey()
+    {
+        if (addingTo != null) { CancelAddCapture(); return; }
+        if (recordingTo != null) { CancelAddRecording(); return; }
+        var open = Windows.OfType<Window>().Where(w => w.IsVisible && (w is CaptureResultWindow || w is ImageEditorWindow { Standalone: true } || w is RecordingWindow)).ToList();
+        var target = open.FirstOrDefault(w => w.IsActive) ?? open.LastOrDefault();
+        if (target is CaptureResultWindow m) m.AddCapture();
+        else if (target is ImageEditorWindow ed) ed.AddCapture();
+        else if (target is RecordingWindow rw) rw.AddRecording();
+        else tray?.ShowTip("Add capture", "Take a capture first: the shortcut adds another one to its save menu (or the editor).");
+    }
+
+    void EndAddCapture()
+    {
+        addingTo = null;
+        addBar?.Close();
+        addBar = null;
+    }
+
+    // A recording window waiting for another recording (its Add recording button): the next recording, started from the
+    // bar at the top of the screen, a shortcut or the tray menu, is added to it instead of opening a window of its own.
+    RecordingWindow? recordingTo;
+    AddRecordingBar? addRecBar;
+
+    /// <summary>How many recordings the waiting recording window holds, or null when none is waiting.</summary>
+    public int? AddingRecordings => recordingTo?.Count;
+
+    public void BeginAddRecording(RecordingWindow w)
+    {
+        if (addingTo != null) CancelAddCapture();
+        if (recordingTo != null && recordingTo != w) recordingTo.ComeBack();
+        recordingTo = w;
+        w.Hide();
+        addRecBar?.Close();
+        addRecBar = new AddRecordingBar(this, w.Count);
+        addRecBar.Show();
+        tray?.Refresh();
+    }
+
+    /// <summary>The bar's Back (or the tray menu's, or the Add capture shortcut): the recording window comes back as it was.</summary>
+    public void CancelAddRecording()
+    {
+        var w = recordingTo;
+        EndAddRecording();
+        w?.ComeBack();
+    }
+
+    public void RecordingTargetClosed(RecordingWindow w)
+    {
+        if (recordingTo == w) EndAddRecording();
+    }
+
+    void EndAddRecording()
+    {
+        recordingTo = null;
+        addRecBar?.Close();
+        addRecBar = null;
+        tray?.Refresh();
     }
 
     (Capture frozen, RECT rect) Freeze()
@@ -582,12 +692,15 @@ internal sealed class App : Application
             ? IntPtr.Zero : h;
     }
 
-    public void CaptureFullScreen() => RunCapture(() =>
+    public void CaptureFullScreen() => CaptureFullScreen(null);
+
+    /// <summary>The screen the mouse is on; <paramref name="delay"/> seconds first instead of Settings' delay (the add bar's "in 3 s").</summary>
+    public void CaptureFullScreen(int? delay) => RunCapture(() =>
     {
         var m = Monitors.FromCursor();
         HandleCapture(Grab(m.Bounds).Bitmap, "Screen", null);
         return Task.CompletedTask;
-    });
+    }, delay);
 
     /// <summary>
     /// Click a window to capture it; from the shortcut, with "take the active window" on, the window in front straight
@@ -666,6 +779,12 @@ internal sealed class App : Application
     public void HandleCapture(BitmapSource bmp, string kind, string? title)
     {
         if (Settings.CaptureSound) Shutter.Play();
+        if (addingTo is { } target)
+        {
+            EndAddCapture();
+            target.Append(bmp);
+            return;
+        }
         switch (Settings.AfterCapture)
         {
             case AfterCapture.Save:
@@ -787,6 +906,7 @@ internal sealed class App : Application
             }
             recordStarting = true;
             stopWhileStarting = false;
+            addRecBar?.Hide();          // adding to a recording window: the bar comes back if this is called off
             countdownStop = new System.Threading.CancellationTokenSource();
             // Desktop icons go before the countdown and stay away until the recording ends (a window recording sees only its window).
             if (kind != RecordKind.Window) recIcons = DesktopIcons.Hide(Settings.HideDesktopIcons);
@@ -826,7 +946,11 @@ internal sealed class App : Application
             recordStarting = false;
             countdownStop?.Dispose();
             countdownStop = null;
-            if (recorder == null) { recCam?.Close(); recCam = null; recIcons?.Dispose(); recIcons = null; }     // called off: the camera goes off, the icons come back
+            if (recorder == null)
+            {
+                recCam?.Close(); recCam = null; recIcons?.Dispose(); recIcons = null;     // called off: the camera goes off, the icons come back
+                if (recordingTo != null) addRecBar?.Show();
+            }
         }
 
         var rec = recorder;
@@ -850,22 +974,27 @@ internal sealed class App : Application
         recCam?.Close(); recCam = null;
         recIcons?.Dispose(); recIcons = null;
         recorder = null;
+        // Made after a recording window's Add recording: it goes to that window (which comes back either way).
+        var addTo = recordingTo is { IsClosed: false } waiting ? waiting : null;
+        if (recordingTo != null) EndAddRecording();
         tray?.Refresh();
         if (discardRecording)
         {
             discardRecording = false;
             TempRecordings.Remove(rec.FilePath);
+            if (!Exiting) addTo?.ComeBack();
             return;
         }
-        if (error != null) { tray?.ShowTip("Recording failed", error); return; }
+        if (error != null) { tray?.ShowTip("Recording failed", error); addTo?.ComeBack(); return; }
         if (rec.Warning != null) tray?.ShowTip("Recorded without some sound", rec.Warning);
         var s = Settings;
         string sound = (s.RecordSystemAudio, s.RecordMic) switch { (true, true) => "computer sound + microphone", (true, false) => "computer sound", (false, true) => "microphone", _ => "no sound" };
         string info = $"{rec.Width} × {rec.Height}  ·  {s.RecordFps} fps  ·  {rec.Codec}  ·  {sound}";
+        var video = new VideoInfo(rec.Width, rec.Height, s.RecordFps, s.RecordSystemAudio || s.RecordMic, TimeSpan.Zero);
+        if (addTo != null) { addTo.Append(rec.FilePath, info, video); return; }
         if (s.RecordShowEditor)
         {
-            var w = new RecordingWindow(this, rec.FilePath, info, title,
-                new VideoInfo(rec.Width, rec.Height, s.RecordFps, s.RecordSystemAudio || s.RecordMic, TimeSpan.Zero));
+            var w = new RecordingWindow(this, rec.FilePath, info, title, video);
             w.Show();
             w.Activate();
         }
@@ -1008,8 +1137,13 @@ internal sealed class App : Application
         askingToClose = true;
         try
         {
+            // A window waiting for another capture is hidden: it comes back to be asked about.
+            var waiting = addingTo;
+            if (waiting != null) CancelAddCapture();
             foreach (var ed in Windows.OfType<ImageEditorWindow>().ToList())
                 if (ed.HasUnsavedWork() && !await ed.AskBeforeAppCloses()) return false;
+            foreach (var m in Windows.OfType<CaptureResultWindow>().ToList())
+                if (m.IsVisible && (m.CaptureCount > 1 || m == waiting) && !await m.AskBeforeAppCloses()) return false;
             return true;
         }
         catch (Exception ex) { Log.Error("asking before exit", ex); return false; }
