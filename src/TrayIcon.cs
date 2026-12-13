@@ -34,7 +34,7 @@ internal sealed class TrayIcon : IDisposable
         {
             open, new Forms.ToolStripSeparator(), region, screen, window, stopRec, draw, new Forms.ToolStripSeparator(),
             still, live, lens, stopLive, new Forms.ToolStripSeparator(), pause, Item("Settings…", (_, _) => app.ShowSettings()),
-            new Forms.ToolStripSeparator(), Item("Exit Ready Zoom and Record", (_, _) => app.ExitApp()),
+            new Forms.ToolStripSeparator(), Item("Exit Ready Zoom and Record", (_, _) => app.ExitByUser()),
         });
         menu.Opening += (_, _) => Refresh();
 

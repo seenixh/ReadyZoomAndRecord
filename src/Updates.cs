@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Reflection;
@@ -11,22 +12,28 @@ using System.Threading.Tasks;
 
 namespace ReadyZoom;
 
+/// <summary>A file attached to a release: where it is, its size and GitHub's SHA-256 of it (when GitHub gives one).</summary>
+internal sealed record ReleaseFile(string Url, long Size, string? Sha256);
+
 /// <summary>The newest release on GitHub.</summary>
 internal sealed class UpdateInfo
 {
     public required Version Version { get; init; }
     public required string PageUrl { get; init; }
     public string Notes { get; init; } = "";
-    public string? ExeUrl { get; set; }
-    public long ExeSize { get; set; }
-    public string? Sha256 { get; set; }
+    /// <summary>The program on its own, ReadyZoomAndRecord.exe.</summary>
+    public ReleaseFile? Exe { get; set; }
+    /// <summary>The installer, ReadyZoomAndRecord-1.2.0-Setup.exe.</summary>
+    public ReleaseFile? Setup { get; set; }
     public string VersionText => Updates.Text(Version);
 }
 
 /// <summary>
-/// Checking GitHub for a newer Ready Zoom and Record, downloading it, and swapping it in. The release's
-/// ReadyZoomAndRecord.exe replaces the running one (Windows allows renaming a running program, not overwriting it),
-/// so this works for installed and stand-alone copies alike, without an administrator.
+/// Checking GitHub for a newer Ready Zoom and Record, downloading it, and putting it in, without an administrator.
+/// A copy the installer put in its folder runs the release's installer (with nothing shown, or its progress after a
+/// click), so Windows' list of apps shows the new version too; the installer starts the app again. A stand-alone copy
+/// swaps the release's ReadyZoomAndRecord.exe in for the running one (Windows allows renaming a running program, not
+/// overwriting it).
 /// </summary>
 internal static class Updates
 {
@@ -114,28 +121,60 @@ internal static class Updates
             if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
                 foreach (var a in assets.EnumerateArray())
                 {
-                    if (!string.Equals(Str(a, "name"), ExeName, StringComparison.OrdinalIgnoreCase)) continue;
-                    info.ExeUrl = Str(a, "browser_download_url");
-                    info.ExeSize = a.TryGetProperty("size", out var size) && size.TryGetInt64(out long n) ? n : 0;
+                    string name = Str(a, "name") ?? "";
+                    if (Str(a, "browser_download_url") is not string url) continue;
+                    long size = a.TryGetProperty("size", out var sz) && sz.TryGetInt64(out long n) ? n : 0;
                     string? digest = Str(a, "digest");
-                    if (digest != null && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)) info.Sha256 = digest[7..];
+                    string? sha = digest != null && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) ? digest[7..] : null;
+                    if (name.Equals(ExeName, StringComparison.OrdinalIgnoreCase)) info.Exe = new ReleaseFile(url, size, sha);
+                    else if (name.Equals(SetupName(v), StringComparison.OrdinalIgnoreCase)) info.Setup = new ReleaseFile(url, size, sha);
                 }
             return info;
         }
     }
 
-    /// <summary>Downloads the release's program and checks it. Returns the file's path.</summary>
-    public static async Task<string> DownloadAsync(UpdateInfo u, IProgress<double>? progress, CancellationToken ct)
+    /// <summary>The installer's name in a release, as release.ps1 makes it.</summary>
+    static string SetupName(Version v) => $"ReadyZoomAndRecord-{Text(v)}-Setup.exe";
+
+    /// <summary>
+    /// True for a copy the installer put in its folder (its uninstaller is beside it): it updates with the release's
+    /// installer. False for a stand-alone copy, which swaps in the release's program.
+    /// </summary>
+    public static bool Installed { get; } = IsInstalled();
+
+    static bool IsInstalled()
     {
-        if (u.ExeUrl == null) throw new Exception("This release has no " + ExeName + " to update with. Use the release page instead.");
-        string dir = Path.Combine(Path.GetTempPath(), ProductName, "update");
-        Directory.CreateDirectory(dir);
-        string file = Path.Combine(dir, $"ReadyZoomAndRecord-{u.VersionText}.exe");
         try
         {
-            using var resp = await http.GetAsync(u.ExeUrl, HttpCompletionOption.ResponseHeadersRead, ct);
+            string? dir = Path.GetDirectoryName(Environment.ProcessPath);
+            return dir != null && Directory.EnumerateFiles(dir, "unins???.exe").Any() && Directory.EnumerateFiles(dir, "unins???.dat").Any();
+        }
+        catch { return false; }
+    }
+
+    /// <summary>What this copy updates with: the installer for an installed copy (the program, if the release has no installer).</summary>
+    public static ReleaseFile? FileFor(UpdateInfo u) => Installed && u.Setup != null ? u.Setup : u.Exe;
+
+    /// <summary>Where updates are downloaded to, and the installer writes its log.</summary>
+    public static string Folder => Path.Combine(Path.GetTempPath(), ProductName, "update");
+
+    /// <summary>True for a downloaded installer (rather than the program on its own).</summary>
+    public static bool IsInstaller(string file) => file.EndsWith("-Setup.exe", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The log an installer writes when an update runs it.</summary>
+    public static string LogFor(string setup) => Path.ChangeExtension(setup, ".log");
+
+    /// <summary>Downloads what this copy updates with (see <see cref="FileFor"/>) and checks it. Returns the file's path.</summary>
+    public static async Task<string> DownloadAsync(UpdateInfo u, IProgress<double>? progress, CancellationToken ct)
+    {
+        var rf = FileFor(u) ?? throw new Exception("This release has nothing to update with. Use the release page instead.");
+        Directory.CreateDirectory(Folder);
+        string file = Path.Combine(Folder, rf == u.Setup ? SetupName(u.Version) : $"ReadyZoomAndRecord-{u.VersionText}.exe");
+        try
+        {
+            using var resp = await http.GetAsync(rf.Url, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!resp.IsSuccessStatusCode) throw new Exception($"The download failed ({(int)resp.StatusCode} {resp.ReasonPhrase}).");
-            long total = resp.Content.Headers.ContentLength ?? u.ExeSize;
+            long total = resp.Content.Headers.ContentLength ?? rf.Size;
             await using (var input = await resp.Content.ReadAsStreamAsync(ct))
             await using (var output = File.Create(file))
             {
@@ -149,27 +188,76 @@ internal static class Updates
                     if (total > 0) progress?.Report((double)done / total);
                 }
             }
-            Verify(file, u);
+            Verify(file, rf);
             return file;
         }
         catch (HttpRequestException ex) { TryDelete(file); throw new Exception("GitHub couldn't be reached. Check your internet connection.", ex); }
         catch { TryDelete(file); throw; }
     }
 
-    /// <summary>Only a complete, untampered, newer Ready Zoom and Record gets swapped in.</summary>
-    public static void Verify(string file, UpdateInfo u)
+    /// <summary>Only a complete, untampered, newer Ready Zoom and Record (or its installer) gets put in.</summary>
+    public static void Verify(string file, ReleaseFile rf)
     {
-        if (u.ExeSize > 0 && new FileInfo(file).Length != u.ExeSize) throw new Exception("The download is incomplete. Try again.");
-        if (u.Sha256 != null)
+        if (rf.Size > 0 && new FileInfo(file).Length != rf.Size) throw new Exception("The download is incomplete. Try again.");
+        if (rf.Sha256 != null)
         {
             using var fs = File.OpenRead(file);
             string hash = Convert.ToHexString(SHA256.HashData(fs));
-            if (!hash.Equals(u.Sha256, StringComparison.OrdinalIgnoreCase)) throw new Exception("The download doesn't match GitHub's checksum, so it wasn't used.");
+            if (!hash.Equals(rf.Sha256, StringComparison.OrdinalIgnoreCase)) throw new Exception("The download doesn't match GitHub's checksum, so it wasn't used.");
         }
         var fvi = FileVersionInfo.GetVersionInfo(file);
-        if (!string.Equals(fvi.ProductName, ProductName, StringComparison.Ordinal)) throw new Exception("The downloaded file isn't " + ProductName + ".");
+        // (An installer's version strings are padded with spaces.)
+        if (!string.Equals(fvi.ProductName?.Trim(), ProductName, StringComparison.Ordinal)) throw new Exception("The downloaded file isn't " + ProductName + ".");
         var v = new Version(fvi.FileMajorPart, fvi.FileMinorPart, fvi.FileBuildPart);
         if (v <= Current) throw new Exception($"The downloaded file is version {Text(v)}, which isn't newer than this one ({CurrentText}).");
+    }
+
+    /// <summary>
+    /// Starts a downloaded, checked installer for this copy's folder and returns its process ID. <paramref name="mode"/>
+    /// says how it was asked for: "auto" (nothing shown; the app comes back in the tray), "click" (its progress shown; the
+    /// app comes back) or "exit" (nothing shown, as the app closes; it isn't started again). The installer waits for this
+    /// process to end before it puts anything in, so the caller exits right after.
+    /// </summary>
+    public static int RunInstaller(string setup, string mode)
+    {
+        string dir = Path.GetDirectoryName(Environment.ProcessPath) ?? throw new Exception("this copy's folder couldn't be found");
+        string quiet = mode == "click" ? "/SILENT" : "/VERYSILENT";
+        string args = $"{quiet} /SUPPRESSMSGBOXES /NORESTART /NOCANCEL /SP- /DIR=\"{dir}\" /LOG=\"{LogFor(setup)}\" " +
+                      $"/UPDATE={mode} /UPDATEPID={Environment.ProcessId}";
+        using var p = Process.Start(new ProcessStartInfo(setup, args) { UseShellExecute = false }) ?? throw new Exception("Windows didn't start it");
+        return p.Id;
+    }
+
+    /// <summary>True while the installer an update started (by its process ID) is still at work.</summary>
+    public static bool InstallerRunning(int pid)
+    {
+        if (pid <= 0) return false;
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return !p.HasExited && p.ProcessName.EndsWith("-Setup", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// Removes downloaded installers that aren't needed any more (this version or older) and the logs of earlier ones; the
+    /// log of the update that brought this version stays, and so does one for a newer version that didn't go in.
+    /// </summary>
+    public static void CleanUpDownloads()
+    {
+        try
+        {
+            if (!Directory.Exists(Folder)) return;
+            foreach (var f in Directory.EnumerateFiles(Folder, "ReadyZoomAndRecord-*-Setup.*"))
+            {
+                if (Parse(Path.GetFileName(f)) is not Version v) continue;
+                string ext = Path.GetExtension(f);
+                if ((ext.Equals(".exe", StringComparison.OrdinalIgnoreCase) && v <= Current) ||
+                    (ext.Equals(".log", StringComparison.OrdinalIgnoreCase) && v < Current)) TryDelete(f);
+            }
+        }
+        catch { }
     }
 
     /// <summary>The copy an update replaced (removed the next time the app starts).</summary>

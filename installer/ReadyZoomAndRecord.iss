@@ -7,6 +7,11 @@
 ; /VERYSILENT (nothing shown). Settings stay in %APPDATA%\Ready Zoom and Record and pictures and
 ; recordings in Pictures / Videos, so uninstalling leaves them. "Start with Windows" and the graphics card choice are the app's
 ; own settings; uninstalling removes them if they belong to this copy.
+; Updates: an installed copy downloads the new installer and runs it with /UPDATE=auto (nothing shown; the app comes back in
+; the tray), /UPDATE=click (its progress shown; the app comes back) or /UPDATE=exit (nothing shown, as the app closes; it
+; isn't started again, unless a copy started meanwhile had to be closed), and /UPDATEPID=<its process ID>: the installer
+; waits for that process to end before it puts anything in. The app is started again whether or not the update went in, and
+; it tells by its own version.
 ; /DTestBuild makes a copy for testing the installer itself: another name and ID, its startup entry in a test key, and no
 ; closing of a running Ready Zoom and Record (/DTestMutex puts that back).
 
@@ -92,7 +97,9 @@ Type: files; Name: "{app}\{#ExeName}.old"
 
 [Code]
 var
-  Updating: Boolean;   // installing over a copy that is already there
+  Updating: Boolean;     // installing over a copy that is already there
+  UpdateMode: String;    // /UPDATE=auto, click or exit: run by the app's own update (see the top)
+  ClosedACopy: Boolean;  // a running copy had to be asked to close
 
 // No questions: the desktop shortcut keeps its earlier choice (none on a first install).
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -130,9 +137,27 @@ begin
     StartTimer := SetTimer(0, 0, 50, CreateCallback(@StartInstalling));
 end;
 
+function InitializeSetup(): Boolean;
+begin
+  UpdateMode := Lowercase(ExpandConstant('{param:UPDATE|}'));
+  Result := True;
+end;
+
+// An update: the app comes back when the installer is done, whether or not the update went in (it can tell by its version),
+// unless it was closed on purpose.
 procedure DeinitializeSetup;
+var
+  Args: String;
+  Code: Integer;
 begin
   if StartTimer <> 0 then KillTimer(0, StartTimer);
+  if UpdateMode = 'auto' then Args := '--restart --tray --updated --silent'
+  else if (UpdateMode = 'click') or ((UpdateMode = 'exit') and ClosedACopy) then Args := '--restart --updated'
+  else exit;
+  try
+    Exec(ExpandConstant('{app}\{#ExeName}'), Args, ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, Code);
+  except
+  end;
 end;
 
 // A first install opens the app (its settings and a tip about the tray icon); an update starts it in the tray.
@@ -162,6 +187,26 @@ begin
   end;
 end;
 
+function OpenProcess(dwDesiredAccess: Longword; bInheritHandle: Bool; dwProcessId: Longword): Longword;
+external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(hHandle: Longword; dwMilliseconds: Longword): Longword;
+external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(hObject: Longword): Bool;
+external 'CloseHandle@kernel32.dll stdcall';
+
+// An update: the app that started it closes right away; wait up to 30 seconds for it to be gone.
+procedure WaitForUpdatingCopy;
+var
+  Pid, H: Longword;
+begin
+  Pid := StrToIntDef(ExpandConstant('{param:UPDATEPID|0}'), 0);
+  if Pid = 0 then exit;
+  H := OpenProcess($00100000, False, Pid);  // SYNCHRONIZE
+  if H = 0 then exit;                       // gone already
+  WaitForSingleObject(H, 30000);
+  CloseHandle(H);
+end;
+
 // Installing over a running copy: close it first. The copy already in the folder (or else the new one, unpacked to a
 // temporary folder) passes the request on to whichever copy is running.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -170,6 +215,7 @@ var
 begin
   Result := '';
   Updating := FileExists(ExpandConstant('{app}\{#ExeName}'));
+  if UpdateMode <> '' then WaitForUpdatingCopy;
   if not CheckForMutexes('{#Mutex}') then exit;
   Exe := ExpandConstant('{app}\{#ExeName}');
   if not FileExists(Exe) then
@@ -184,6 +230,7 @@ begin
       Result := 'Ready Zoom and Record is still running. Right-click its icon in the notification area, choose Exit, then run this installer again.';
       exit;
     end;
+  ClosedACopy := True;
 end;
 
 function InitializeUninstall(): Boolean;

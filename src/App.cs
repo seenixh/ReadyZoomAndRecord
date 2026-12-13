@@ -97,9 +97,11 @@ internal sealed class App : Application
         bool updated = args.Any(a => a.Equals("--updated", StringComparison.OrdinalIgnoreCase));
         bool silently = args.Any(a => a.Equals("--silent", StringComparison.OrdinalIgnoreCase));
         CleanUpAfterUpdate();
-        StartUpdateChecks();
+        bool notInstalled = InstallerFailed(restarted: updated, tell: !updated || silently);
+        StartUpdateChecks(soon: notInstalled);
         string? cmd = Program.CommandFrom(args);
-        if (updated && silently) Log.Write($"updated to version {Updates.CurrentText} automatically");
+        if (notInstalled && updated) { if (!silently) ShowSettings("Updates"); }   // after a click: the Updates page says why
+        else if (updated && silently) Log.Write($"updated to version {Updates.CurrentText} automatically");
         else if (updated) tray?.ShowTip("Updated", $"Ready Zoom and Record is now version {Updates.CurrentText}.", () => ShowSettings("Updates"));
         else if (cmd != null) RunCommand(cmd);
         else if (!trayStart && !Settings.StartInTray) ShowSettings();
@@ -113,9 +115,10 @@ internal sealed class App : Application
     public event Action? UpdateFound;
     readonly DispatcherTimer updateTimer = new();
 
-    /// <summary>The copy an update replaced goes once it has closed.</summary>
+    /// <summary>The copy an update replaced goes once it has closed, and so do installers that aren't needed any more.</summary>
     void CleanUpAfterUpdate()
     {
+        _ = Task.Run(Updates.CleanUpDownloads);
         string exe = Environment.ProcessPath ?? "";
         if (exe.Length == 0 || Updates.CleanUp(exe)) return;
         int tries = 0;
@@ -125,17 +128,57 @@ internal sealed class App : Application
     }
 
     /// <summary>
-    /// Checks GitHub about once a day (if allowed), quietly. Something new is installed with nothing shown (if allowed),
-    /// otherwise a tray message says so.
+    /// After an installer an update started: did the new version go in? The installer starts the app again when it's done
+    /// (<paramref name="restarted"/>), whether or not it did, unless it ran as the app was closed; so the old version finding
+    /// itself here means it didn't. That's said once per version (<paramref name="tell"/>: in the tray), and it isn't tried
+    /// again by itself for a day. True when it didn't go in.
     /// </summary>
-    void StartUpdateChecks()
+    bool InstallerFailed(bool restarted, bool tell)
+    {
+        if (Updates.Parse(Settings.UpdateFailed) is Version f && f <= Updates.Current)
+        {
+            Settings.UpdateFailed = "";          // it went in since
+            Settings.UpdateFailedAt = null;
+            SaveSoon();
+        }
+        if (Updates.Parse(Settings.UpdateInstalling) is not Version wanted) return false;
+        // Started some other way while the installer is still at work: it closes this copy and starts it again, or the
+        // next start checks. (The installer's first process is still ending as it starts the app again.)
+        if (!restarted && Updates.InstallerRunning(Settings.UpdateInstallerPid)) return false;
+        Settings.UpdateInstalling = "";
+        Settings.UpdateInstallerPid = 0;
+        SaveSoon();
+        string text = Updates.Text(wanted);
+        if (Updates.Current >= wanted) { Log.Write($"update {text} installed"); return false; }
+        bool toldBefore = Settings.UpdateFailed == text;
+        Settings.UpdateFailed = text;
+        Settings.UpdateFailedAt = DateTime.Now;
+        Log.Write($"update {text} didn't go in; the installer's log is in {Updates.Folder}");
+        if (tell && !toldBefore)
+            tray?.ShowTip("Not updated", $"Ready Zoom and Record {text} couldn't be installed, so you still have {Updates.CurrentText}. " +
+                                         "It tries again tomorrow.\nClick to install it now.", () => ShowSettings("Updates"));
+        return true;
+    }
+
+    /// <summary>True for the version that didn't go in by itself less than a day ago (it isn't tried again by itself yet).</summary>
+    public bool RecentlyFailed(UpdateInfo u) =>
+        u.VersionText == Settings.UpdateFailed && Settings.UpdateFailedAt is DateTime t && DateTime.Now - t < TimeSpan.FromHours(20);
+
+    /// <summary>
+    /// Checks GitHub about once a day (if allowed), quietly. Something new is installed with nothing shown (if allowed),
+    /// otherwise a tray message says so. <paramref name="soon"/>: the first check doesn't wait for a day to pass (so the
+    /// Updates page has the version that didn't go in).
+    /// </summary>
+    void StartUpdateChecks(bool soon)
     {
         updateTimer.Interval = TimeSpan.FromSeconds(Updates.Quick ? 3 : 30);
         updateTimer.Tick += async (_, _) =>
         {
             updateTimer.Interval = TimeSpan.FromHours(3);
             if (!Settings.CheckForUpdates) return;
-            if (!Updates.Quick && Settings.LastUpdateCheck is DateTime last && DateTime.Now - last < TimeSpan.FromHours(20)) return;
+            bool now = soon;
+            soon = false;
+            if (!now && !Updates.Quick && Settings.LastUpdateCheck is DateTime last && DateTime.Now - last < TimeSpan.FromHours(20)) return;
             await CheckForUpdatesAsync(quiet: true);
         };
         updateTimer.Start();
@@ -153,9 +196,9 @@ internal sealed class App : Application
             {
                 AvailableUpdate = u;
                 UpdateFound?.Invoke();
-                if (quiet && u.VersionText != Settings.SkipVersion)
+                if (quiet && u.VersionText != Settings.SkipVersion && !RecentlyFailed(u))   // one that didn't go in was said already
                 {
-                    if (Settings.InstallUpdatesAutomatically && u.ExeUrl != null && u.Version != silentFailed) _ = DownloadSilentlyAsync(u);
+                    if (Settings.InstallUpdatesAutomatically && Updates.FileFor(u) != null) _ = DownloadSilentlyAsync(u);
                     else TellAboutUpdate(u);
                 }
             }
@@ -176,7 +219,7 @@ internal sealed class App : Application
     // ---- updates that install themselves, with nothing shown
 
     string? silentFile;                 // downloaded and checked, waiting for a quiet moment
-    Version? silentVersion, silentFailed;
+    Version? silentVersion;
     bool silentDownloading;
     DispatcherTimer? silentTimer;
 
@@ -227,40 +270,101 @@ internal sealed class App : Application
         silentTimer?.Stop();
         string file = silentFile;
         silentFile = null;
-        string? error = ApplyUpdate(file, silently: true);         // on success the app restarts into the new version
+        string? error = ApplyUpdate(file, silently: true);         // on success the app closes; the new version starts
         if (error == null) return;
-        // It can't go in by itself (the folder can't be written to, say): from now on the update is offered the usual way.
+        // It can't go in by itself (the installer can't be started, the folder can't be written to): it's offered the
+        // usual way, and tried by itself again a day later.
         Log.Write("automatic update: " + error);
-        silentFailed = silentVersion;
+        NotInstalled(silentVersion);
         try { File.Delete(file); } catch { }
         UpdateFound?.Invoke();
         if (AvailableUpdate is { } u) TellAboutUpdate(u);
     }
 
+    void NotInstalled(Version? v)
+    {
+        if (v == null) return;
+        Settings.UpdateFailed = Updates.Text(v);
+        Settings.UpdateFailedAt = DateTime.Now;
+        SaveSoon();
+    }
+
     /// <summary>
-    /// Puts a downloaded, checked update in place and restarts into it. Returns what went wrong, or null (and the app exits).
-    /// <paramref name="silently"/>: the new version starts in the tray with no message.
+    /// Puts a downloaded, checked update in and restarts into it: an installer is started (it waits for the app to close,
+    /// then starts the new version), or the program is swapped in and started. Returns what went wrong, or null (and the
+    /// app exits). <paramref name="silently"/>: nothing is shown, and the new version starts in the tray with no message;
+    /// otherwise the installer shows its progress.
     /// </summary>
     public string? ApplyUpdate(string downloaded, bool silently = false)
     {
         if (recorder != null) return "Stop the recording first, then update.";
         string exe = Environment.ProcessPath ?? "";
         if (exe.Length == 0) return "This copy's location couldn't be found.";
-        string? problem = Updates.Install(downloaded, exe);
-        if (problem != null) return problem;
+        if (Updates.IsInstaller(downloaded))
+        {
+            string? error = StartInstaller(downloaded, silently ? "auto" : "click");
+            if (error != null) return error;
+        }
+        else
+        {
+            string? problem = Updates.Install(downloaded, exe);
+            if (problem != null) return problem;
+            try { Process.Start(new ProcessStartInfo(exe, silently ? "--restart --tray --updated --silent" : "--restart --updated") { UseShellExecute = false }); }
+            catch (Exception ex)
+            {
+                Updates.Restore(exe);
+                return "The new version couldn't be started (" + ex.Message + "), so nothing was changed.";
+            }
+        }
         if (silentFile != null && !string.Equals(silentFile, downloaded, StringComparison.OrdinalIgnoreCase))
         {
             try { File.Delete(silentFile); } catch { }    // one waiting for a quiet moment isn't needed now
             silentFile = null;
         }
-        try { Process.Start(new ProcessStartInfo(exe, silently ? "--restart --tray --updated --silent" : "--restart --updated") { UseShellExecute = false }); }
-        catch (Exception ex)
-        {
-            Updates.Restore(exe);
-            return "The new version couldn't be started (" + ex.Message + "), so nothing was changed.";
-        }
         ExitNow();          // open pictures were asked about first (by hand), or none are open (automatically)
         return null;
+    }
+
+    /// <summary>
+    /// Starts a downloaded installer (see <see cref="Updates.RunInstaller"/>), noting which version it's for so the next
+    /// start can tell whether it went in. Null once it has started, otherwise what went wrong.
+    /// </summary>
+    string? StartInstaller(string setup, string mode)
+    {
+        var fv = FileVersionInfo.GetVersionInfo(setup);
+        Settings.UpdateInstalling = $"{fv.FileMajorPart}.{fv.FileMinorPart}.{fv.FileBuildPart}";
+        try { Settings.UpdateInstallerPid = Updates.RunInstaller(setup, mode); }
+        catch (Exception ex)
+        {
+            Log.Error("starting the installer", ex);
+            Settings.UpdateInstalling = "";
+            Settings.UpdateInstallerPid = 0;
+            return "The installer couldn't be started (" + ex.Message + ").";
+        }
+        finally { Settings.Save(); }
+        Log.Write($"installer for {Settings.UpdateInstalling} started ({mode})");
+        return null;
+    }
+
+    /// <summary>
+    /// Exiting by choice, with an update downloaded and waiting for a quiet moment: it goes in now, with nothing shown,
+    /// and the app isn't started again (the next start is the new version).
+    /// </summary>
+    void InstallOnExit()
+    {
+        if (silentFile is not string file || recorder != null || recordStarting) return;
+        if (!Settings.InstallUpdatesAutomatically || !Settings.CheckForUpdates) return;
+        silentFile = null;
+        silentTimer?.Stop();
+        string? error;
+        if (Updates.IsInstaller(file)) error = StartInstaller(file, "exit");
+        else
+        {
+            string exe = Environment.ProcessPath ?? "";
+            error = exe.Length == 0 ? "this copy's location couldn't be found" : Updates.Install(file, exe);
+        }
+        if (error == null) Log.Write($"update {silentVersion} goes in as the app closes");
+        else { Log.Write("update on exit: " + error); NotInstalled(silentVersion); }
     }
 
     static ImageSource? LoadWindowIcon()
@@ -1150,11 +1254,20 @@ internal sealed class App : Application
         finally { askingToClose = false; }
     }
 
-    /// <summary>Exit (the tray, Settings, the capture menu, or --exit from the installer): asks about unsaved pictures first.</summary>
-    public async void ExitApp()
+    /// <summary>
+    /// Exit chosen in the tray, the capture menu or Settings: as <see cref="ExitApp"/>, and an update waiting for a quiet
+    /// moment goes in as the app closes.
+    /// </summary>
+    public void ExitByUser() => Close(byUser: true);
+
+    /// <summary>Exit (--exit from the installer or the command line, or a restart): asks about unsaved pictures first.</summary>
+    public void ExitApp() => Close(byUser: false);
+
+    async void Close(bool byUser)
     {
         if (Exiting || askingToClose) return;       // a second request while the question is up waits for its answer
         if (!await ReadyToClose()) return;
+        if (byUser) InstallOnExit();
         ExitNow();
     }
 

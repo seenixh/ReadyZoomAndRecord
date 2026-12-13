@@ -438,15 +438,19 @@ ReadyZoomAndRecord.exe --draw | --history | --settings | --tray | --exit
 ```
 
 ## Updates
-**Settings › Updates** shows the version, checks GitHub for a newer release and installs it: it downloads the release's
-`ReadyZoomAndRecord.exe`, checks its size, its SHA-256 against GitHub's and that it really is a newer Ready Zoom and Record,
-then swaps it in for the running copy and restarts (settings are kept). This works for installed and stand-alone copies alike.
+**Settings › Updates** shows the version, checks GitHub for a newer release and installs it. An installed copy downloads
+the release's installer, checks its size, its SHA-256 against GitHub's and that it really is a newer Ready Zoom and Record,
+then runs it: Download and install shows the installer's progress, and the app starts again when it's done (settings are
+kept). Windows' list of apps then shows the new version too. A stand-alone copy downloads `ReadyZoomAndRecord.exe` instead,
+checks it the same way, swaps it in for the running copy and restarts. Neither needs an administrator.
 With **Check for updates automatically** on, it looks once a day. With **Install updates by themselves** on (the default),
-a new version is downloaded and checked in the background and swapped in with nothing shown: only when the PC has been
-left alone for a few minutes and nothing of Ready Zoom and Record is open or recording, so nothing is lost. The app restarts
-in the tray. Switch it off and a tray message says when there's something new instead, with nothing downloaded until you
-choose to. A version you skipped is never installed. A check is one request to GitHub's releases API and sends nothing about you.
-The same page links to this repository, its releases and issues.
+a new version is downloaded and checked in the background and put in with nothing shown: when the PC has been left alone
+for a few minutes and nothing of Ready Zoom and Record is open or recording (the app restarts in the tray), or when you
+exit Ready Zoom and Record (it isn't started again; the next start is the new version). If an update doesn't go in, a
+tray message says so once, the app carries on as it was, and it tries again by itself a day later; the installer's log is
+in `%TEMP%\Ready Zoom and Record\update`. Switch it off and a tray message says when there's something new instead, with
+nothing downloaded until you choose to. A version you skipped is never installed. A check is one request to GitHub's
+releases API and sends nothing about you. The same page links to this repository, its releases and issues.
 
 ## Files
 * Settings: `%APPDATA%\Ready Zoom and Record\settings.json`, the Recent list in `history.json` (file paths only), errors
@@ -478,5 +482,6 @@ The same page links to this repository, its releases and issues.
   Each writes its result to a `.txt` next to the output. `READYZOOM_FRAME_DUMP=file.png` makes the CPU live renderer
   save one frame. In Debug builds, `READYZOOM_TEST_VERSION=1.1.9`, `READYZOOM_TEST_API=<url of a release's JSON>` and
   `READYZOOM_TEST_QUICK=1` let the running app find and install an update from a local server within seconds (on a
-  scratch copy of the build folder, since the update replaces its exe), and `READYZOOM_SCREENSHOTS=1` lets the recording
+  scratch copy of the build folder, since the update replaces its exe, or a copy installed with the test installer
+  from `.\release.ps1 -TestInstaller`, for updates through the installer), and `READYZOOM_SCREENSHOTS=1` lets the recording
   bar, the frame and the countdown show up in screenshots, for pictures like the ones here.

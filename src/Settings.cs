@@ -267,6 +267,10 @@ internal sealed class AppSettings
     public bool InstallUpdatesAutomatically { get; set; } = true;   // with nothing shown, at a quiet moment
     public DateTime? LastUpdateCheck { get; set; }
     public string SkipVersion { get; set; } = "";
+    public string UpdateInstalling { get; set; } = "";             // the version an installer was started for (checked at the next start)
+    public int UpdateInstallerPid { get; set; }
+    public string UpdateFailed { get; set; } = "";                 // a version that didn't go in, and when: tried again by itself a day later
+    public DateTime? UpdateFailedAt { get; set; }
 
     /// <summary>16× is Windows Magnifier's top level too: each screen pixel becomes a clear 16 × 16 block.</summary>
     public const double MinZoom = 1.5, StillCeiling = 16.0, LiveCeiling = 3.0;

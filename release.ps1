@@ -1,6 +1,7 @@
 # Makes the files for a GitHub release in dist\<version>\ (needs the .NET 10 SDK and Inno Setup 6):
 #   ReadyZoomAndRecord-<version>-Setup.exe  the installer (for this Windows account only, no administrator needed)
-#   ReadyZoomAndRecord.exe                  the program on its own (runs from any folder), and what Settings > Updates downloads
+#   ReadyZoomAndRecord.exe                  the program on its own (runs from any folder), and what stand-alone copies update with
+#                                           (installed copies download and run the installer; 1.7.0 and older use this file too)
 # Both include .NET, so they run on any 64-bit Windows 10 (2004 or later) or 11 PC without installing anything else.
 # The version is <Version> in ReadyZoomAndRecord.csproj. -TestInstaller also makes a test installer (another name and ID)
 # for trying the installer out without touching a real install. bin\ is left alone, so a running copy doesn't matter.

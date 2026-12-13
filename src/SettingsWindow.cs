@@ -70,7 +70,7 @@ internal sealed class SettingsWindow : Window
         left.Children.Add(brand);
 
         var exit = new Button { Content = "Exit Ready Zoom and Record", HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(6, 12, 6, 0) };
-        exit.Click += (_, _) => app.ExitApp();
+        exit.Click += (_, _) => app.ExitByUser();
         DockPanel.SetDock(exit, Dock.Bottom);
         left.Children.Add(exit);
 
@@ -83,7 +83,9 @@ internal sealed class SettingsWindow : Window
                 VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0),
             });
             row.Children.Add(new TextBlock { Text = name, FontSize = 14, VerticalAlignment = VerticalAlignment.Center });
-            nav.Items.Add(new ListBoxItem { Content = row, Padding = new Thickness(10, 8, 10, 8) });
+            var item = new ListBoxItem { Content = row, Padding = new Thickness(10, 8, 10, 8) };
+            System.Windows.Automation.AutomationProperties.SetName(item, name);   // what screen readers say for the item
+            nav.Items.Add(item);
         }
         nav.SelectionChanged += (_, _) => ShowPage();
         left.Children.Add(nav);
@@ -141,7 +143,7 @@ internal sealed class SettingsWindow : Window
             Hide();
             app.TrayTip();
         }
-        else Dispatcher.BeginInvoke(app.ExitApp);
+        else Dispatcher.BeginInvoke(app.ExitByUser);
     }
 
     /// <summary>Opens a page by name ("Capture", "Shortcuts", …).</summary>
@@ -1064,11 +1066,7 @@ internal sealed class SettingsWindow : Window
         buttons.Children.Add(install);
         buttons.Children.Add(releasePage);
         buttons.Children.Add(skip);
-        var how = Secondary(new TextBlock
-        {
-            FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0),
-            Text = "Downloads the new " + Updates.ExeName + " from GitHub, checks it, swaps it in and restarts. Your settings stay as they are.",
-        });
+        var how = Secondary(new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0) });
         var panel = new StackPanel { Margin = new Thickness(16, 14, 16, 16) };
         foreach (var e in new FrameworkElement[] { title, notes, progress, problem, buttons, how }) panel.Children.Add(e);
         var updateCard = Card(panel);
@@ -1081,8 +1079,14 @@ internal sealed class SettingsWindow : Window
             if (u == null || u.Version <= Updates.Current) { updateCard.Visibility = Visibility.Collapsed; return; }
             title.Text = $"Version {u.VersionText} is available";
             notes.Text = PlainNotes(u.Notes);
-            how.Text = "Downloads the new " + Updates.ExeName + " from GitHub, checks it, swaps it in and restarts. Your settings stay as they are." +
-                       (app.UpdateWaiting ? " It's downloaded already, and goes in by itself the next time the PC is left alone for a few minutes." : "");
+            how.Text = (Updates.FileFor(u) is { } f && f == u.Setup
+                           ? "Downloads the new installer from GitHub, checks it and runs it (it shows its progress), then Ready Zoom and Record starts again."
+                           : "Downloads the new " + Updates.ExeName + " from GitHub, checks it, swaps it in and restarts.") +
+                       " Your settings stay as they are." +
+                       (u.VersionText == S.UpdateFailed ? " It couldn't be installed last time" +
+                                                          (S.InstallUpdatesAutomatically ? ", and tries again by itself a day later." : ".") :
+                        app.UpdateWaiting ? " It's downloaded already, and goes in by itself the next time the PC is left alone for a few minutes, " +
+                                            "or when you exit Ready Zoom and Record." : "");
             skip.Visibility = u.VersionText == S.SkipVersion ? Visibility.Collapsed : Visibility.Visible;
             updateCard.Visibility = Visibility.Visible;
         }
@@ -1118,7 +1122,7 @@ internal sealed class SettingsWindow : Window
         {
             if (downloading != null) { downloading.Cancel(); return; }
             if (app.AvailableUpdate is not { } u) return;
-            if (u.ExeUrl == null) { OpenUrl(u.PageUrl); return; }
+            if (Updates.FileFor(u) == null) { OpenUrl(u.PageUrl); return; }
             downloading = new CancellationTokenSource();
             install.Content = "Cancel";
             check.IsEnabled = false;
@@ -1154,8 +1158,8 @@ internal sealed class SettingsWindow : Window
             Toggle("Check for updates automatically", "About once a day, in the background.",
                 () => S.CheckForUpdates, v => S.CheckForUpdates = v),
             Toggle("Install updates by themselves", "A new version is downloaded, checked and put in with nothing shown, when the PC has been left alone " +
-                   "for a few minutes and nothing of Ready Zoom and Record is open or recording; it carries on in the tray. Off: a message in the tray " +
-                   "says when there's a new version, and nothing is downloaded until you choose to. A skipped version is never installed.",
+                   "for a few minutes and nothing of Ready Zoom and Record is open or recording (it carries on in the tray), or when you exit it. " +
+                   "Off: a message in the tray says when there's a new version, and nothing is downloaded until you choose to. A skipped version is never installed.",
                 () => S.InstallUpdatesAutomatically, v => S.InstallUpdatesAutomatically = v),
             Row("What a check sends", "Only a request to GitHub for the newest release, like opening the releases page in a browser. Nothing about you or this PC.", null)));
 

@@ -507,7 +507,8 @@ internal static class TestHarness
         if (args.Length > 4) Updates.ApiOverride = args[4];
         string outp = args[2], target = args[3];
         var u = Updates.LatestAsync().GetAwaiter().GetResult();
-        string line = $"latest {u.VersionText}, exe {(u.ExeUrl != null ? "yes" : "no")}, {u.ExeSize} bytes, sha256 {u.Sha256 ?? "none"}";
+        string line = $"latest {u.VersionText}, exe {(u.Exe != null ? $"{u.Exe.Size} bytes, sha256 {u.Exe.Sha256 ?? "none"}" : "none")}, " +
+                      $"setup {(u.Setup != null ? $"{u.Setup.Size} bytes, sha256 {u.Setup.Sha256 ?? "none"}" : "none")}, installed copy {Updates.Installed}";
         if (u.Version <= Updates.Current) { Write(outp, line + $"; not newer than {Updates.CurrentText}"); return 0; }
         double last = 0;
         var sw = System.Diagnostics.Stopwatch.StartNew();

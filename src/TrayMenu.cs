@@ -281,7 +281,7 @@ internal sealed class TrayMenu : Window
 
         var foot = new DockPanel { Margin = new Thickness(4, 10, 2, 0) };
         var exit = new Button { Content = "Exit", Padding = new Thickness(14, 4, 14, 4) };
-        exit.Click += (_, _) => Do(app.ExitApp);
+        exit.Click += (_, _) => Do(app.ExitByUser);
         DockPanel.SetDock(exit, Dock.Right);
         foot.Children.Add(exit);
         var recentRow = new StackPanel { Orientation = Orientation.Horizontal };
