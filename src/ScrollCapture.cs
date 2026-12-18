@@ -590,6 +590,7 @@ internal static class ScrollCapture
 internal sealed class ScrollLog
 {
     public static string FilePath => Path.Combine(Log.Folder, "ScrollCapture.log");
+    public static string OldFilePath => Path.Combine(Log.Folder, "ScrollCapture.old.log");
     public static string ScreensFolder => Path.Combine(Log.Folder, "Scroll capture screens");
     readonly Stopwatch clock = Stopwatch.StartNew();
     readonly bool keepScreens;
@@ -602,7 +603,7 @@ internal sealed class ScrollLog
         {
             Directory.CreateDirectory(Log.Folder);
             var fi = new FileInfo(FilePath);
-            if (fi.Exists && fi.Length > 1024 * 1024) File.Move(FilePath, Path.Combine(Log.Folder, "ScrollCapture.old.log"), true);
+            if (fi.Exists && fi.Length > 1024 * 1024) File.Move(FilePath, OldFilePath, true);
             File.AppendAllText(FilePath, $"{Environment.NewLine}==== {DateTime.Now:yyyy-MM-dd HH:mm:ss}, Ready Zoom and Record {Updates.CurrentText}{Environment.NewLine}");
             if (keepScreens)
             {
@@ -615,7 +616,8 @@ internal sealed class ScrollLog
 
     public void Line(string text)
     {
-        try { File.AppendAllText(FilePath, $"{clock.ElapsedMilliseconds,7} ms  {text}{Environment.NewLine}"); } catch { }
+        // Personal details are masked, as in the app's log
+        try { File.AppendAllText(FilePath, $"{clock.ElapsedMilliseconds,7} ms  {LogPrivacy.Scrub(text)}{Environment.NewLine}"); } catch { }
     }
 
     /// <summary>Keeps a picture taken while scrolling (only when the setting is on); returns its name for the log line.</summary>
@@ -639,14 +641,12 @@ internal sealed class ScrollLog
         return $" [{name}]";
     }
 
-    /// <summary>A window for the log: its program, class, title and place on the screen.</summary>
+    /// <summary>A window for the log: its program, class and place on the screen.</summary>
     public static string Describe(IntPtr h)
     {
         if (h == IntPtr.Zero) return "none";
         var cls = new StringBuilder(256);
         GetClassName(h, cls, 256);
-        var title = new StringBuilder(256);
-        GetWindowText(h, title, 256);
         string app = "?";
         try
         {
@@ -656,9 +656,8 @@ internal sealed class ScrollLog
         }
         catch { }
         GetWindowRect(h, out var r);
-        string t = title.ToString();
-        if (t.Length > 70) t = t[..67] + "...";
-        return $"{app} {cls} \"{t}\" at {r.Left},{r.Top} {r.Width}x{r.Height}";
+        // Not its title: that can name a person or a document (the log is for sending)
+        return $"{app} {cls} at {r.Left},{r.Top} {r.Width}x{r.Height}";
     }
 }
 

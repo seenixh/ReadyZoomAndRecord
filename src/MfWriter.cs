@@ -97,7 +97,7 @@ internal sealed unsafe class MfWriter : IDisposable
                     last = null;
                     break;
                 }
-                catch (Exception ex) { last = ex; Release(ref writer); Log.Write($"Encoder setup ({(useHevc ? "HEVC" : "H.264")}) failed: {ex.Message}"); }
+                catch (Exception ex) { last = ex; Release(ref writer); Log.Warn($"Encoder setup ({(useHevc ? "HEVC" : "H.264")}) failed: {ex.Message}"); }
             }
             if (last != null) throw last;
         }

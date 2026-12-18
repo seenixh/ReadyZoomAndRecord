@@ -182,7 +182,7 @@ internal static class EditorApps
                     Marshal.Release(ppv);
                     int hr = e.Handler.Invoke(data);
                     if (hr == 0) return;
-                    Log.Write($"Open with {e.Name} failed (0x{hr:X8}).");
+                    Log.Warn($"Open with {e.Name} failed (0x{hr:X8}).");
                 }
             }
         }

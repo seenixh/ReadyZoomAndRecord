@@ -86,7 +86,11 @@ load more as you reach the bottom get time to load. It stops at the end, at the 
 you press Esc or right-click, or if another window comes up over the part being scrolled. Each scrolling capture is
 described step by step in `ScrollCapture.log` in the settings folder; turn on Settings › Capture › Keep the screens of
 the last scrolling capture to also keep the pictures it took, for troubleshooting.
-An optional 3, 5 or 10 second delay is in the menu. The window shortcut can also take the window in front right away,
+An optional delay (1, 2, 3, 5 or 10 seconds) is in the menu, to open a menu or hover over something first. While one is
+set, the menu's delay button is red and says so in bold ("3 s delay active"), and blinks once as the menu opens. The
+countdown shows next to the pointer and follows it (above and to the left, where menus and tooltips don't open), saying
+what comes next ("Then drag an area": the screen dims for the selection only when it ends); press a capture shortcut
+again during the countdown to cancel it. The window shortcut can also take the window in front right away,
 and window pictures can be taken as they look on screen or as just the window, leaving out anything in front of it
 (Settings › Capture › Window captures). A camera sound on each capture is optional.
 
@@ -452,9 +456,18 @@ in `%TEMP%\Ready Zoom and Record\update`. Switch it off and a tray message says 
 nothing downloaded until you choose to. A version you skipped is never installed. A check is one request to GitHub's
 releases API and sends nothing about you. The same page links to this repository, its releases and issues.
 
+## Problems and logs
+The app keeps a log of what it does and what goes wrong: errors and crashes with their details, warnings, each capture
+and selection (and its delay), and updates; each run starts with the version and Windows. **Settings › Problems and
+logs › Save logs…** puts this copy's version, Windows, screens and capture setup, the app's log, the scrolling capture's
+log and the update logs in one text file, and says where it went; **Report a problem…** also opens GitHub's form for a
+new issue with the version and Windows filled in, to attach the file to. Personal details are masked before anything is
+written, and again in the saved file: your Windows user name and user folder (`C:\Users\<name>` becomes `%USERPROFILE%`),
+this PC's name, email addresses, IP addresses and coordinates. Window titles and what's in your pictures aren't logged.
+
 ## Files
-* Settings: `%APPDATA%\Ready Zoom and Record\settings.json`, the Recent list in `history.json` (file paths only), errors
-  in `ReadyZoomAndRecord.log` beside it, and a
+* Settings: `%APPDATA%\Ready Zoom and Record\settings.json`, the Recent list in `history.json` (file paths only), the log
+  in `ReadyZoomAndRecord.log` beside it (`ReadyZoomAndRecord.log.old` once it passes 1 MB), and a
   step-by-step account of the latest scrolling captures in `ScrollCapture.log` (with the pictures of the last one in
   `Scroll capture screens` when that setting is on).
 * Captures: `Pictures\Ready Zoom and Record`; recordings: `Videos\Ready Zoom and Record` (both changeable). Recordings are written to
@@ -478,7 +491,8 @@ releases API and sends nothing about you. The same page links to this repository
   `--test-fitgif in.mp4 out.gif limitMB fps width start end`, `--test-private picture.png out` (what Hide details
   would cover), `--test-join in.mp4 out.mp4 a1 b1 [a2 b2 …]` (keeps those parts, joined), `--test-mic seconds out`
   (the microphone's level), `--test-icons out [crops]` (hides the desktop icons for a moment and reports what
-  changed on screen).
+  changed on screen), `--test-delay out` (the countdown, cancelling it, and the menu's delay button; nothing is shown
+  and no picture is taken), `--test-logs out` (masking, the saved log file and the Problems and logs page).
   Each writes its result to a `.txt` next to the output. `READYZOOM_FRAME_DUMP=file.png` makes the CPU live renderer
   save one frame. In Debug builds, `READYZOOM_TEST_VERSION=1.1.9`, `READYZOOM_TEST_API=<url of a release's JSON>` and
   `READYZOOM_TEST_QUICK=1` let the running app find and install an update from a local server within seconds (on a

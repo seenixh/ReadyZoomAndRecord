@@ -3368,12 +3368,12 @@ internal sealed class Annotator
                 s.CopyPixels(px, thumbW * 4, 0);
                 thumb = px;
             }
-            catch (Exception ex) { Log.Write("Outline color: " + ex.Message); }
+            catch (Exception ex) { Log.Warn("Outline color: " + ex.Message); }
         }
         if (thumb == null) return false;
         List<Point> samples;
         try { samples = Along(g, 32); }
-        catch (Exception ex) { Log.Write("Outline color: " + ex.Message); return false; }
+        catch (Exception ex) { Log.Warn("Outline color: " + ex.Message); return false; }
         int n = 0, red = 0, blue = 0;
         foreach (var along in samples)
         {

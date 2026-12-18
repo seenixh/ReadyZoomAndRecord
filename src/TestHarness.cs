@@ -12,7 +12,7 @@ namespace ReadyZoom;
 ///   ReadyZoomAndRecord.exe --test-scroll x y w h file.png      (scrolling capture of a screen area)
 /// Each writes a one-line result to "file.txt".
 /// </summary>
-internal static class TestHarness
+internal static partial class TestHarness
 {
     public static int Run(string[] args)
     {
@@ -41,6 +41,8 @@ internal static class TestHarness
                 "--test-fitmp4" => FitMp4(args),
                 "--test-player" => Player(args),
                 "--test-fitgif" => FitGif(args),
+                "--test-delay" => DelayTest(args),
+                "--test-logs" => LogsTest(args),
                 _ => 2,
             };
         }

@@ -9,13 +9,17 @@ using static ReadyZoom.Native;
 
 namespace ReadyZoom;
 
-/// <summary>The small zoom-level badge shown during live zoom. Click-through, never takes focus,
-/// and kept out of the magnified picture (and out of screenshots) so it is never zoomed itself.</summary>
+/// <summary>The small zoom-level badge shown during live zoom, and the capture delay's countdown (next to the pointer, and
+/// following it). Click-through, never takes focus, and kept out of the magnified picture (and out of screenshots) so it
+/// is never zoomed or captured itself.</summary>
 internal sealed class LevelOsd : Window
 {
     readonly TextBlock text = new() { Foreground = Brushes.White, FontSize = 20, FontWeight = FontWeights.SemiBold };
     readonly TextBlock sub = new() { Foreground = new SolidColorBrush(Color.FromArgb(0xC8, 0xFF, 0xFF, 0xFF)), FontSize = 12, Margin = new Thickness(0, 2, 0, 0) };
     readonly DispatcherTimer timer = new();
+    // Near the pointer: moved with it while shown
+    readonly DispatcherTimer follow = new() { Interval = TimeSpan.FromMilliseconds(15) };
+    bool nearPointer;
     MonitorInfo? monitor;
     public IntPtr Hwnd { get; }
 
@@ -36,6 +40,7 @@ internal sealed class LevelOsd : Window
         var stack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
         text.HorizontalAlignment = HorizontalAlignment.Center;
         sub.HorizontalAlignment = HorizontalAlignment.Center;
+        sub.TextAlignment = TextAlignment.Center;
         stack.Children.Add(text);
         stack.Children.Add(sub);
         Content = new Border
@@ -55,9 +60,10 @@ internal sealed class LevelOsd : Window
         {
             timer.Stop();
             var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(300));
-            fade.Completed += (_, _) => { if (Opacity < 0.05) { Hide(); LiveZoom.OsdAbove = IntPtr.Zero; } };
+            fade.Completed += (_, _) => { if (Opacity < 0.05) { Hide(); follow.Stop(); LiveZoom.OsdAbove = IntPtr.Zero; } };
             BeginAnimation(OpacityProperty, fade);
         };
+        follow.Tick += (_, _) => { if (IsVisible && nearPointer) Place(); else follow.Stop(); };
     }
 
     IntPtr Hook(IntPtr h, int msg, IntPtr wp, IntPtr lp, ref bool handled)
@@ -68,6 +74,26 @@ internal sealed class LevelOsd : Window
     }
 
     public void ShowMessage(string big, string? small, MonitorInfo mon, double seconds = 1.1)
+    {
+        nearPointer = false;
+        follow.Stop();
+        text.FontSize = 20;
+        Show(big, small, mon, seconds);
+    }
+
+    /// <summary>
+    /// Next to the pointer, and following it while shown: above and to the left of it, where menus and tooltips don't
+    /// open (below or to the right when there's no room), for the capture delay's countdown.
+    /// </summary>
+    public void ShowNearPointer(string big, string? small, double seconds)
+    {
+        nearPointer = true;
+        text.FontSize = 30;
+        Show(big, small, Monitors.FromCursor(), seconds);
+        follow.Start();
+    }
+
+    void Show(string big, string? small, MonitorInfo mon, double seconds)
     {
         monitor = mon;
         text.Text = big;
@@ -88,6 +114,7 @@ internal sealed class LevelOsd : Window
     void Place()
     {
         if (monitor == null || !IsVisible) return;
+        if (nearPointer) { PlaceNearPointer(); return; }
         GetWindowRect(Hwnd, out var r);
         var b = monitor.Bounds;
         int x = b.Left + (b.Width - r.Width) / 2;
@@ -95,8 +122,34 @@ internal sealed class LevelOsd : Window
         SetWindowPos(Hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
+    void PlaceNearPointer()
+    {
+        var p = Monitors.Cursor();
+        var m = Monitors.FromPoint(p);
+        GetWindowRect(Hwnd, out var r);
+        var (x, y) = NearPointer(p, m.Bounds, r.Width, r.Height, m.Scale);
+        if (x == r.Left && y == r.Top) return;
+        SetWindowPos(Hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    /// <summary>
+    /// Where a w × h box goes next to the pointer at <paramref name="p"/> on a screen: above and to the left of it, or
+    /// below or to the right where there's no room (far enough to clear the pointer itself), always on that screen.
+    /// </summary>
+    internal static (int X, int Y) NearPointer(POINT p, RECT screen, int w, int h, double scale)
+    {
+        int gap = (int)(18 * scale), clear = (int)(30 * scale);
+        int x = p.X - gap - w, y = p.Y - gap - h;
+        if (x < screen.Left) x = p.X + clear;
+        if (y < screen.Top) y = p.Y + clear;
+        x = Math.Clamp(x, screen.Left, Math.Max(screen.Left, screen.Right - w));
+        y = Math.Clamp(y, screen.Top, Math.Max(screen.Top, screen.Bottom - h));
+        return (x, y);
+    }
+
     public void HideNow()
     {
+        follow.Stop();
         timer.Stop();
         BeginAnimation(OpacityProperty, null);
         Hide();

@@ -89,7 +89,7 @@ internal static class DesktopIcons
             if (list != IntPtr.Zero && !IsWindowVisible(list) && !WindowsHidesIcons())
             {
                 ShowWindowAsync(list, SW_SHOWNA);
-                Log.Write("Desktop icons were still hidden from the last run; shown again.");
+                Log.Warn("Desktop icons were still hidden from the last run; shown again.");
             }
             File.Delete(Marker);
         }

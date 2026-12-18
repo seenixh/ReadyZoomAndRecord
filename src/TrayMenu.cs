@@ -6,6 +6,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using static ReadyZoom.Native;
 
@@ -57,7 +58,9 @@ internal sealed class TrayMenu : Window
         };
         Loaded += (_, _) => Place();
         SizeChanged += (_, _) => Place();
-        Deactivated += (_, _) => { if (!closing && !ComboOpen()) SafeClose(); };
+        Deactivated += (_, _) => { if (!closing && !ComboOpen() && delayMenu?.IsOpen != true) SafeClose(); };
+        // A capture delay that is on blinks once as the menu opens, so it isn't missed (not with Windows' animation effects off)
+        ContentRendered += (_, _) => { if (S.CaptureDelay > 0 && SystemParameters.ClientAreaAnimation) BlinkDelay(); };
         PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) { e.Handled = true; SafeClose(); } };
         Closed += (_, _) => { if (Current == this) Current = null; };
     }
@@ -108,6 +111,113 @@ internal sealed class TrayMenu : Window
     }
 
     static string Short(string hk) { var h = Hotkey.Parse(hk); return h.IsEmpty ? "" : h.ToString(); }
+
+    // ---- the capture delay: a button that opens a list of delays. While one is set, it's red and says so in bold
+    // ("3 s delay active"), so a delay that's on isn't missed (and the countdown, next to the pointer, says what's next).
+
+    internal static readonly int[] Delays = [0, 1, 2, 3, 5, 10];        // the same as Settings › Capture › Delay
+    static string DelayText(int v) => v == 0 ? "No delay" : $"{v} s delay";
+    internal static readonly Color DelayRed = Color.FromRgb(0xC4, 0x2B, 0x1C);   // white text on it reads well (5.9:1), light or dark
+
+    Button? delayButton;
+    TextBlock? delayLabel;
+    ContextMenu? delayMenu;
+
+    Button DelayButton()
+    {
+        delayLabel = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
+        var chevron = new TextBlock { Text = "\uE70D", FontFamily = Kit.Glyphs, FontSize = 10, Margin = new Thickness(8, 1, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        row.Children.Add(delayLabel);
+        row.Children.Add(chevron);
+        var b = new Button
+        {
+            Content = row, Margin = new Thickness(12, 6, 4, 0), Padding = new Thickness(10, 4, 8, 5), BorderThickness = new Thickness(1),
+            Template = ChipTemplate(), Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "Wait before capturing (to open a menu or hover over something first)",
+        };
+        System.Windows.Automation.AutomationProperties.SetName(b, "Capture delay");
+        var menu = new ContextMenu { PlacementTarget = b, Placement = PlacementMode.Bottom };
+        foreach (int v in Delays)
+        {
+            var it = new MenuItem { Header = DelayText(v), Tag = v };
+            it.Click += (_, _) => { S.CaptureDelay = v; app.Changed(); ShowDelay(); };
+            menu.Items.Add(it);
+        }
+        menu.Opened += (_, _) => { foreach (MenuItem it in menu.Items) it.IsChecked = it.Tag is int v && v == S.CaptureDelay; };
+        // Back to the menu after choosing (or closed by a click elsewhere, when another app came forward)
+        menu.Closed += (_, _) => Dispatcher.BeginInvoke(() =>
+        {
+            if (closing || !IsVisible || IsActive) return;
+            GetWindowThreadProcessId(GetForegroundWindow(), out int pid);
+            if (pid == Environment.ProcessId) Activate(); else SafeClose();
+        }, DispatcherPriority.Background);
+        b.Click += (_, _) => menu.IsOpen = true;
+        delayButton = b;
+        delayMenu = menu;
+        ShowDelay();
+        return b;
+    }
+
+    /// <summary>The delay as it's set: plain when there's none; red, bold and bigger ("3 s delay active") when there is.</summary>
+    void ShowDelay()
+    {
+        if (delayButton is not { } b || delayLabel is not { } label) return;
+        int v = S.CaptureDelay;
+        if (v > 0)
+        {
+            label.Text = DelayText(v) + " active";
+            b.Background = new SolidColorBrush(DelayRed);
+            b.BorderBrush = new SolidColorBrush(DelayRed);
+            b.Foreground = Brushes.White;
+            b.FontWeight = FontWeights.Bold;
+            b.FontSize = 14;
+        }
+        else
+        {
+            label.Text = DelayText(0);
+            b.SetResourceReference(BackgroundProperty, "ControlFillColorDefaultBrush");
+            b.SetResourceReference(BorderBrushProperty, "ControlStrokeColorDefaultBrush");
+            b.SetResourceReference(ForegroundProperty, "TextFillColorPrimaryBrush");
+            b.FontWeight = FontWeights.Normal;
+            b.FontSize = 12;
+        }
+    }
+
+    /// <summary>One blink of the delay button: out and back in, a moment after the menu shows.</summary>
+    void BlinkDelay()
+    {
+        if (delayButton is not { } b) return;
+        var blink = new DoubleAnimationUsingKeyFrames { BeginTime = TimeSpan.FromMilliseconds(250) };
+        blink.KeyFrames.Add(new LinearDoubleKeyFrame(1, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+        blink.KeyFrames.Add(new LinearDoubleKeyFrame(0.1, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(140))));
+        blink.KeyFrames.Add(new DiscreteDoubleKeyFrame(0.1, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(320))));
+        blink.KeyFrames.Add(new LinearDoubleKeyFrame(1, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(460))));
+        b.BeginAnimation(OpacityProperty, blink);
+    }
+
+    /// <summary>A rounded box that shows the button's own colors (the theme's button look would change them on hover).</summary>
+    static ControlTemplate ChipTemplate()
+    {
+        var chrome = new FrameworkElementFactory(typeof(Border), "chrome");
+        chrome.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+        chrome.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(BackgroundProperty));
+        chrome.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(BorderBrushProperty));
+        chrome.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(BorderThicknessProperty));
+        chrome.SetValue(Border.PaddingProperty, new TemplateBindingExtension(PaddingProperty));
+        var content = new FrameworkElementFactory(typeof(ContentPresenter));
+        content.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        content.SetValue(VerticalAlignmentProperty, VerticalAlignment.Center);
+        chrome.AppendChild(content);
+        var t = new ControlTemplate(typeof(Button)) { VisualTree = chrome };
+        var hover = new Trigger { Property = IsMouseOverProperty, Value = true };
+        hover.Setters.Add(new Setter(OpacityProperty, 0.85, "chrome"));
+        t.Triggers.Add(hover);
+        var pressed = new Trigger { Property = System.Windows.Controls.Primitives.ButtonBase.IsPressedProperty, Value = true };
+        pressed.Setters.Add(new Setter(OpacityProperty, 0.7, "chrome"));
+        t.Triggers.Add(pressed);
+        return t;
+    }
 
     Button Tile(string glyph, string text, string tip, Action a, bool enabled = true, bool accent = false, bool keepOpen = false)
     {
@@ -213,15 +323,7 @@ internal sealed class TrayMenu : Window
 
         // ---- capture
         var capHead = new DockPanel();
-        var delay = new ComboBox { Width = 112, Margin = new Thickness(0, 6, 4, 0), ToolTip = "Wait before capturing (to open a menu first)" };
-        foreach (var (v, label) in new[] { (0, "No delay"), (3, "3 s delay"), (5, "5 s delay"), (10, "10 s delay") })
-        {
-            var it = new ComboBoxItem { Content = label, Tag = v };
-            delay.Items.Add(it);
-            if (S.CaptureDelay == v) delay.SelectedItem = it;
-        }
-        if (delay.SelectedItem == null) delay.SelectedIndex = 0;
-        delay.SelectionChanged += (_, _) => { if (delay.SelectedItem is ComboBoxItem { Tag: int v }) { S.CaptureDelay = v; app.Changed(); } };
+        var delay = DelayButton();
         DockPanel.SetDock(delay, Dock.Right);
         capHead.Children.Add(delay);
         capHead.Children.Add(Section("SCREEN CAPTURE"));

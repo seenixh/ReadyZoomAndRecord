@@ -37,7 +37,7 @@ internal static class TempRecordings
                 }
                 await Task.Delay(500);
             }
-            Log.Write($"Could not remove the temporary recording {string.Join(", ", files.Where(File.Exists))} yet; it goes the next time the app starts.");
+            Log.Warn($"Could not remove the temporary recording {string.Join(", ", files.Where(File.Exists))} yet; it goes the next time the app starts.");
         });
     }
 

@@ -266,7 +266,7 @@ internal static class Ffmpeg
         {
             string[] lines;
             lock (err) lines = err.ToString().Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToArray();
-            Log.Write($"ffmpeg exit {p.ExitCode}: {string.Join(" ", args)}{Environment.NewLine}  " + string.Join(Environment.NewLine + "  ", lines.TakeLast(25)));
+            Log.Warn($"ffmpeg exit {p.ExitCode}: {string.Join(" ", args)}{Environment.NewLine}  " + string.Join(Environment.NewLine + "  ", lines.TakeLast(25)));
             throw new InvalidOperationException("ffmpeg stopped: " + string.Join(" ", lines.TakeLast(3)));
         }
     }

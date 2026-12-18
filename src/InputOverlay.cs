@@ -90,7 +90,7 @@ internal sealed class InputOverlay : Window
         if (keys) list.Add(new RAWINPUTDEVICE { UsagePage = 1, Usage = 6, Flags = flags, Target = on ? hwnd : IntPtr.Zero });
         if (list.Count == 0) return;
         bool ok = RegisterRawInputDevices(list.ToArray(), (uint)list.Count, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
-        if (on) { registered = ok; if (!ok) Log.Write($"Clicks and keys: couldn't listen for input ({Marshal.GetLastWin32Error()})"); }
+        if (on) { registered = ok; if (!ok) Log.Warn($"Clicks and keys: couldn't listen for input ({Marshal.GetLastWin32Error()})"); }
         else registered = false;
     }
 

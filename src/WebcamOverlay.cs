@@ -37,7 +37,7 @@ internal sealed class WebcamOverlay : Window
         try
         {
             string? problem = await w.StartAsync();
-            if (problem != null) { Log.Write("Webcam: " + problem); await w.StopAsync(); w.Close(); failed(problem); return null; }
+            if (problem != null) { Log.Warn("Webcam: " + problem); await w.StopAsync(); w.Close(); failed(problem); return null; }
             w.Show();
             return w;
         }
@@ -134,7 +134,7 @@ internal sealed class WebcamOverlay : Window
                 .FirstOrDefault();
             if (format != null) await source.SetFormatAsync(format);
         }
-        catch (Exception ex) { Log.Write("webcam: keeping the camera's format (" + ex.Message + ")"); }
+        catch (Exception ex) { Log.Warn("webcam: keeping the camera's format (" + ex.Message + ")"); }
 
         reader = await capture.CreateFrameReaderAsync(source);
         reader.AcquisitionMode = MediaFrameReaderAcquisitionMode.Realtime;

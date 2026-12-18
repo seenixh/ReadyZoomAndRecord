@@ -238,10 +238,10 @@ internal sealed class LiveZoom
                     if (o.Filter != ColorFilter.None) { var fx = Effect(o.Filter); MagSetColorEffect(mag, ref fx); }
                     UsingGpu = true;
                 }
-                else Log.Write("The Windows magnifier is not available; live zoom is using the CPU renderer.");
+                else Log.Warn("The Windows magnifier is not available; live zoom is using the CPU renderer.");
             }
             if (!UsingGpu && !SetWindowDisplayAffinity(host, WDA_EXCLUDEFROMCAPTURE))
-                Log.Write("Could not keep the live zoom window out of its own screen copy (needs Windows 10 2004 or later).");
+                Log.Warn("Could not keep the live zoom window out of its own screen copy (needs Windows 10 2004 or later).");
 
             var clock = Stopwatch.StartNew();
             double last = 0, zoom = o.Animate ? 1.0 : Target, appliedZoom = -1, interval = FrameInterval(m0);
@@ -447,7 +447,7 @@ internal static class WheelHook
             threadId = GetCurrentThreadId();
             proc = Callback;
             IntPtr hook = SetWindowsHookEx(WH_MOUSE_LL, proc, GetModuleHandle(null), 0);
-            if (hook == IntPtr.Zero) Log.Write($"Mouse wheel hook failed ({Marshal.GetLastWin32Error()}).");
+            if (hook == IntPtr.Zero) Log.Warn($"Mouse wheel hook failed ({Marshal.GetLastWin32Error()}).");
             PeekMessage(out _, IntPtr.Zero, 0, 0, 0);    // make sure this thread has a message queue
             ready.Set();
             while (GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref msg); DispatchMessage(ref msg); }

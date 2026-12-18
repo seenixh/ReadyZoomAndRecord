@@ -22,6 +22,7 @@ internal sealed class PickResult
     public IntPtr Window;              // the window (or scrollable pane) picked; zero for a dragged area
     public string? Title;
     public POINT? Point;               // where it was clicked; null for a dragged area
+    public bool Dragged;               // an area dragged (not a click or Enter)
     public required MonitorInfo Monitor;
 }
 
@@ -38,6 +39,10 @@ internal static class SelectionOverlay
         void Finish(PickResult? r)
         {
             if (tcs.Task.IsCompleted) return;
+            Log.Info($"Selection ({mode}): " + (r == null ? "canceled"
+                : r.Dragged ? $"dragged an area, {r.Rect.Width}×{r.Rect.Height}"
+                : r.Point != null ? (r.Window != IntPtr.Zero ? "clicked a window" : "clicked the desktop (the whole screen)") + $", {r.Rect.Width}×{r.Rect.Height}"
+                : $"pressed Enter, {r.Rect.Width}×{r.Rect.Height}"));
             foreach (var o in overlays) o.CloseQuietly();
             tcs.TrySetResult(r);
         }
@@ -456,7 +461,7 @@ internal sealed class OverlayWindow : Window
         bool wasDrag = dragging && RegionMode && sel.Width >= 4 && sel.Height >= 4;
         dragStart = null;
         dragging = false;
-        if (wasDrag) { Done(sel, mode == PickMode.ScrollTarget ? TopWindowAt(new POINT(sel.Left + sel.Width / 2, sel.Top + sel.Height / 2)) : IntPtr.Zero, null); return; }
+        if (wasDrag) { Done(sel, mode == PickMode.ScrollTarget ? TopWindowAt(new POINT(sel.Left + sel.Width / 2, sel.Top + sel.Height / 2)) : IntPtr.Zero, null, dragged: true); return; }
         // A click: take what is highlighted.
         var at = CursorPos();
         FindHover(at);
@@ -484,10 +489,10 @@ internal sealed class OverlayWindow : Window
         toastTimer.Start();
     }
 
-    void Done(RECT r, IntPtr hwnd, string? title, POINT? at = null)
+    void Done(RECT r, IntPtr hwnd, string? title, POINT? at = null, bool dragged = false)
     {
         if (mode is PickMode.RecordRegion && (r.Width < 16 || r.Height < 16)) return;
-        finish(new PickResult { Rect = r, Window = hwnd, Title = title, Point = at, Monitor = Monitor });
+        finish(new PickResult { Rect = r, Window = hwnd, Title = title, Point = at, Dragged = dragged, Monitor = Monitor });
     }
 
     void OnKey(object sender, KeyEventArgs e)
