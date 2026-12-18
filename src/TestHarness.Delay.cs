@@ -151,7 +151,7 @@ internal static partial class TestHarness
             SetDwmInt(osd.Hwnd, DWMWA_CLOAK, 1);
             SetField(app, "osd", osd);
             var text = Find<TextBlock>(osd.Content).ToList();
-            osd.ShowNearPointer("3", "Then drag an area\nPress the shortcut again to cancel", 5);
+            osd.ShowNearPointer("3", "DELAY ACTIVE", 5, alert: true);
             Pump(120);
             GetWindowRect(osd.Hwnd, out var r);
             var cur = Monitors.Cursor();
@@ -160,12 +160,17 @@ internal static partial class TestHarness
             c.Check("countdown is next to the pointer", Math.Abs(r.Left - ex) <= 2 && Math.Abs(r.Top - ey) <= 2, $"at {r.Left},{r.Top}, expected {ex},{ey}");
             long style = GetWindowLongPtr(osd.Hwnd, GWL_EXSTYLE).ToInt64();
             c.Check("countdown is click-through and never takes the focus", (style & WS_EX_TRANSPARENT) != 0 && (style & WS_EX_NOACTIVATE) != 0);
-            c.Check("countdown number is big", text[0].FontSize >= 28, text[0].FontSize.ToString());
+            bool Red(TextBlock t) => t.Foreground == LevelOsd.AlertBrush;
+            c.Check("countdown is the number and DELAY ACTIVE, both red and bold, the number big",
+                text[0].Text == "3" && text[1].Text == "DELAY ACTIVE" && Red(text[0]) && Red(text[1])
+                && text[0].FontWeight == FontWeights.Bold && text[1].FontWeight == FontWeights.Bold && text[0].FontSize >= 36 && text[1].FontSize >= 18,
+                $"{text[0].FontSize} / {text[1].FontSize}");
             Snap((FrameworkElement)osd.Content, outBase + "-countdown.png", 600, Brushes.SteelBlue);
             osd.ShowMessage("2.0×", null, mon);
             Pump(80);
             GetWindowRect(osd.Hwnd, out r);
-            c.Check("the zoom level badge is still at the bottom of the screen", r.Bottom > mon.Bounds.Bottom - 200 * mon.Scale && text[0].FontSize == 20);
+            c.Check("the zoom level badge is still at the bottom of the screen, white as before",
+                r.Bottom > mon.Bounds.Bottom - 200 * mon.Scale && text[0].FontSize == 20 && text[0].Foreground == Brushes.White && text[0].FontWeight == FontWeights.SemiBold);
             osd.HideNow();
 
             // ---- a delayed capture, and stopping it with another capture (its shortcut). Stand-in captures go through
@@ -173,20 +178,20 @@ internal static partial class TestHarness
             var busy = typeof(App).GetField("busy", BindingFlags.NonPublic | BindingFlags.Instance)!;
             var run = typeof(App).GetMethod("RunCapture", BindingFlags.NonPublic | BindingFlags.Instance)!;
             int ran = 0;
-            void Start(int? delay, string what, string? then) =>
-                run.Invoke(app, new object?[] { (Func<System.Threading.Tasks.Task>)(() => { ran++; return System.Threading.Tasks.Task.CompletedTask; }), delay, what, then });
+            void Start(int? delay, string what) =>
+                run.Invoke(app, new object?[] { (Func<System.Threading.Tasks.Task>)(() => { ran++; return System.Threading.Tasks.Task.CompletedTask; }), delay, what });
             long mark = LogLength();
-            Start(3, "Full screen", "Then the screen is captured");
+            Start(3, "Full screen");
             Pump(300);
             c.Check("countdown shows 3", osd.IsVisible && text[0].Text == "3", text[0].Text);
-            c.Check("countdown says what's next and how to stop it",
-                text[1].Text == "Then the screen is captured\nPress the shortcut again to cancel", text[1].Text.Replace("\n", " | "));
+            c.Check("countdown says DELAY ACTIVE, in red", text[1].Text == "DELAY ACTIVE" && Red(text[0]) && Red(text[1]), text[1].Text);
             Pump(1000);
             c.Check("countdown counts down to 2", text[0].Text == "2", text[0].Text);
             c.Check("busy while counting down", (bool)busy.GetValue(app)!);
-            Start(null, "Region", "Then drag an area");          // the region shortcut, pressed during the countdown
+            Start(null, "Region");                               // the region shortcut, pressed during the countdown
             Pump(250);
-            c.Check("another capture stops the countdown", text[0].Text == "Canceled" && text[1].Text == "No picture was taken", text[0].Text);
+            c.Check("another capture stops the countdown (said in white, not red)", text[0].Text == "Canceled" && text[1].Text == "No picture was taken"
+                && text[0].Foreground == Brushes.White && text[0].FontSize == 20, text[0].Text);
             c.Check("not busy after stopping", !(bool)busy.GetValue(app)! && Field<object>(app, "countdown") == null);
             Pump(2300);
             c.Check("nothing was captured", ran == 0, $"{ran}");
@@ -198,10 +203,10 @@ internal static partial class TestHarness
 
             // ---- the delay set in Settings, for a region
             S.CaptureDelay = 2;
-            Start(null, "Region", "Then drag an area");
+            Start(null, "Region");
             Pump(300);
-            c.Check("Settings' 2 s delay counts from 2, for a region", text[0].Text == "2" && text[1].Text.StartsWith("Then drag an area"), text[0].Text + " / " + text[1].Text.Replace("\n", " | "));
-            Start(null, "Window", "Then click a window");
+            c.Check("Settings' 2 s delay counts from 2, in red", text[0].Text == "2" && text[1].Text == "DELAY ACTIVE" && Red(text[0]), text[0].Text + " / " + text[1].Text);
+            Start(null, "Window");
             Pump(250);
             c.Check("the window shortcut stops it too", text[0].Text == "Canceled" && !(bool)busy.GetValue(app)!);
             Pump(1500);
@@ -210,7 +215,7 @@ internal static partial class TestHarness
             S.CaptureDelay = 0;
             bool shownAtCapture = true;
             run.Invoke(app, new object?[] { (Func<System.Threading.Tasks.Task>)(() => { ran++; shownAtCapture = osd.IsVisible; return System.Threading.Tasks.Task.CompletedTask; }),
-                1, "Last region", "Then the same area is captured" });
+                1, "Last region" });
             Pump(1500);
             c.Check("when the countdown runs out the capture goes ahead, with the countdown gone", ran == 1 && !shownAtCapture && !(bool)busy.GetValue(app)!,
                 $"ran {ran}, countdown shown at capture {shownAtCapture}");
@@ -218,7 +223,7 @@ internal static partial class TestHarness
             bool RunsAtOnce()
             {
                 int before = ran;
-                Start(null, "Full screen", null);
+                Start(null, "Full screen");
                 return ran == before + 1;
             }
 

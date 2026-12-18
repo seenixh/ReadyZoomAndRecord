@@ -621,10 +621,9 @@ internal sealed class App : Application
 
     /// <summary>
     /// Runs one capture at a time, after the optional delay (Settings, or <paramref name="delay"/>), and reports failures.
-    /// <paramref name="what"/> names the capture for the log; <paramref name="then"/> says, under the countdown, what
-    /// happens when it ends ("Then drag an area"). A capture started during the countdown stops it instead.
+    /// <paramref name="what"/> names the capture for the log. A capture started during the countdown stops it instead.
     /// </summary>
-    async void RunCapture(Func<Task> body, int? delay = null, string what = "Capture", string? then = null)
+    async void RunCapture(Func<Task> body, int? delay = null, string what = "Capture")
     {
         if (busy)
         {
@@ -643,11 +642,11 @@ internal sealed class App : Application
                 countdown = cd;
                 try
                 {
-                    // Next to the pointer, so it's seen wherever one is looking, and saying what comes next (dragging
-                    // before the screen dims does nothing)
+                    // Next to the pointer, in red, so it's seen wherever one is looking (dragging before the screen dims
+                    // for the selection does nothing)
                     for (int n = wait; n > 0; n--)
                     {
-                        osd?.ShowNearPointer(n.ToString(), (then ?? "Then the picture is taken") + "\nPress the shortcut again to cancel", 1.2);
+                        osd?.ShowNearPointer(n.ToString(), "DELAY ACTIVE", 1.2, alert: true);
                         await Task.Delay(1000, cd.Token);
                     }
                 }
@@ -804,7 +803,7 @@ internal sealed class App : Application
         if (pick.Window == IntPtr.Zero) { Settings.LastRegion = new[] { r.Left, r.Top, r.Right, r.Bottom }; SaveSoon(); }
         var bmp = pick.Window != IntPtr.Zero ? await WindowOnly(pick.Window) : null;
         HandleCapture(bmp ?? frozen.Crop(r.Left - vr.Left, r.Top - vr.Top, r.Width, r.Height), pick.Window != IntPtr.Zero ? "Window" : "Region", pick.Title);
-    }, what: "Region", then: "Then drag an area");
+    }, what: "Region");
 
     /// <summary>
     /// The window's own pixels, even where something covers it, when Settings › Capture › Window pictures asks for
@@ -838,7 +837,7 @@ internal sealed class App : Application
         var m = Monitors.FromCursor();
         HandleCapture(Grab(m.Bounds).Bitmap, "Screen", null);
         return Task.CompletedTask;
-    }, delay, "Full screen", "Then the screen is captured");
+    }, delay, "Full screen");
 
     /// <summary>
     /// Click a window to capture it; from the shortcut, with "take the active window" on, the window in front straight
@@ -869,8 +868,7 @@ internal sealed class App : Application
             if (ScreenGrab.IsEmpty(r)) return;
             var own = pick.Window != IntPtr.Zero ? await WindowOnly(pick.Window) : null;
             HandleCapture(own ?? frozen.Crop(r.Left - vr.Left, r.Top - vr.Top, r.Width, r.Height), "Window", pick.Title);
-        }, what: active != IntPtr.Zero ? "Window (the one in front)" : "Window",
-           then: active != IntPtr.Zero ? "Then the window in front is captured" : "Then click a window");
+        }, what: active != IntPtr.Zero ? "Window (the one in front)" : "Window");
     }
 
     public void CaptureWindowFromList(WindowInfo w) => RunCapture(async () =>
@@ -888,7 +886,7 @@ internal sealed class App : Application
             bmp = Capture.Screen(r, Settings.CaptureCursor).Bitmap;
         }
         HandleCapture(bmp, "Window", w.Title);
-    }, what: "Window from the list", then: "Then the window is captured");
+    }, what: "Window from the list");
 
     public void CaptureLastRegion()
     {
@@ -898,7 +896,7 @@ internal sealed class App : Application
             var r = ScreenGrab.Intersect(new RECT(a[0], a[1], a[2], a[3]), ScreenGrab.VirtualScreen);
             if (!ScreenGrab.IsEmpty(r)) HandleCapture(Grab(r).Bitmap, "Region", null);
             return Task.CompletedTask;
-        }, what: "Last region", then: "Then the same area is captured");
+        }, what: "Last region");
     }
 
     public void CaptureScrolling(bool webPage) => RunCapture(async () =>
@@ -912,7 +910,7 @@ internal sealed class App : Application
         var bmp = await ScrollCapture.RunAsync(r, pick.Window, pick.Point, webPage || Settings.ScrollToTopFirst, Settings.ScrollMaxHeight,
                                                webPage ? "Web page" : "Scrolling", Settings.ScrollKeepScreens);
         if (bmp != null) HandleCapture(bmp, webPage ? "Web page" : "Scrolling", pick.Title);
-    }, what: webPage ? "Full web page" : "Scrolling", then: webPage ? "Then click the page" : "Then click the part that scrolls");
+    }, what: webPage ? "Full web page" : "Scrolling");
 
     /// <summary>What happens to a fresh capture: the menu, or straight to file and/or clipboard (Settings › Capture).</summary>
     public void HandleCapture(BitmapSource bmp, string kind, string? title)

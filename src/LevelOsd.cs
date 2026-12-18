@@ -15,7 +15,11 @@ namespace ReadyZoom;
 internal sealed class LevelOsd : Window
 {
     readonly TextBlock text = new() { Foreground = Brushes.White, FontSize = 20, FontWeight = FontWeights.SemiBold };
-    readonly TextBlock sub = new() { Foreground = new SolidColorBrush(Color.FromArgb(0xC8, 0xFF, 0xFF, 0xFF)), FontSize = 12, Margin = new Thickness(0, 2, 0, 0) };
+    readonly TextBlock sub = new() { Foreground = SubBrush, FontSize = 12, Margin = new Thickness(0, 2, 0, 0) };
+    static readonly Brush SubBrush = Frozen(new SolidColorBrush(Color.FromArgb(0xC8, 0xFF, 0xFF, 0xFF)));
+    /// <summary>The capture delay's countdown: a bright red that reads well on the badge's dark background (5.3:1).</summary>
+    internal static readonly Brush AlertBrush = Frozen(new SolidColorBrush(Color.FromRgb(0xFF, 0x4D, 0x4D)));
+    static Brush Frozen(Brush b) { b.Freeze(); return b; }
     readonly DispatcherTimer timer = new();
     // Near the pointer: moved with it while shown
     readonly DispatcherTimer follow = new() { Interval = TimeSpan.FromMilliseconds(15) };
@@ -77,20 +81,42 @@ internal sealed class LevelOsd : Window
     {
         nearPointer = false;
         follow.Stop();
-        text.FontSize = 20;
+        Plain();
         Show(big, small, mon, seconds);
     }
 
     /// <summary>
     /// Next to the pointer, and following it while shown: above and to the left of it, where menus and tooltips don't
-    /// open (below or to the right when there's no room), for the capture delay's countdown.
+    /// open (below or to the right when there's no room). <paramref name="alert"/>: the capture delay's countdown, in
+    /// red, the number big and the line under it bold and large ("DELAY ACTIVE").
     /// </summary>
-    public void ShowNearPointer(string big, string? small, double seconds)
+    public void ShowNearPointer(string big, string? small, double seconds, bool alert = false)
     {
         nearPointer = true;
-        text.FontSize = 30;
+        if (alert)
+        {
+            text.Foreground = sub.Foreground = AlertBrush;
+            text.FontSize = 40;
+            text.FontWeight = FontWeights.Bold;
+            sub.FontSize = 20;
+            sub.FontWeight = FontWeights.Bold;
+            sub.Margin = new Thickness(0, -2, 0, 0);
+        }
+        else Plain();
         Show(big, small, Monitors.FromCursor(), seconds);
         follow.Start();
+    }
+
+    // The zoom level badge's look
+    void Plain()
+    {
+        text.Foreground = Brushes.White;
+        text.FontSize = 20;
+        text.FontWeight = FontWeights.SemiBold;
+        sub.Foreground = SubBrush;
+        sub.FontSize = 12;
+        sub.FontWeight = FontWeights.Normal;
+        sub.Margin = new Thickness(0, 2, 0, 0);
     }
 
     void Show(string big, string? small, MonitorInfo mon, double seconds)

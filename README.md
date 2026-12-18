@@ -88,8 +88,8 @@ described step by step in `ScrollCapture.log` in the settings folder; turn on Se
 the last scrolling capture to also keep the pictures it took, for troubleshooting.
 An optional delay (1, 2, 3, 5 or 10 seconds) is in the menu, to open a menu or hover over something first. While one is
 set, the menu's delay button is red and says so in bold ("3 s delay active"), and blinks once as the menu opens. The
-countdown shows next to the pointer and follows it (above and to the left, where menus and tooltips don't open), saying
-what comes next ("Then drag an area": the screen dims for the selection only when it ends); press a capture shortcut
+countdown shows next to the pointer and follows it (above and to the left, where menus and tooltips don't open): the
+seconds left and **DELAY ACTIVE**, in red. The screen dims for the selection only when it ends; press a capture shortcut
 again during the countdown to cancel it. The window shortcut can also take the window in front right away,
 and window pictures can be taken as they look on screen or as just the window, leaving out anything in front of it
 (Settings › Capture › Window captures). A camera sound on each capture is optional.
