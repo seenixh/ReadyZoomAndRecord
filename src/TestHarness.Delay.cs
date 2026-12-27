@@ -14,7 +14,7 @@ using static ReadyZoom.Native;
 namespace ReadyZoom;
 
 /// <summary>
-/// Tests for the capture delay (the countdown next to the pointer, cancelling it, the capture menu's delay button) and
+/// Tests for the capture delay (the countdown box, cancelling it, the capture menu's delay button) and
 /// for the logs (masking, the saved file, the Problems and logs page). Nothing is shown on the screen: the countdown is
 /// cloaked, the menu and Settings aren't opened, and the pointer isn't moved.
 ///   ReadyZoomAndRecord.exe --test-delay out      (out.txt: PASS/FAIL lines; out-*.png: pictures to look at)
@@ -65,8 +65,11 @@ internal static partial class TestHarness
     /// <summary>An element laid out and drawn to a PNG on the theme's background, without a window on the screen.</summary>
     static void Snap(FrameworkElement e, string path, double width, Brush? back = null)
     {
-        e.Measure(new Size(width, double.PositiveInfinity));
-        e.Arrange(new Rect(new Point(0, 0), new Size(Math.Max(1, e.DesiredSize.Width), Math.Max(1, e.DesiredSize.Height))));
+        if (width > 0)                       // 0: as it is in its window
+        {
+            e.Measure(new Size(width, double.PositiveInfinity));
+            e.Arrange(new Rect(new Point(0, 0), new Size(Math.Max(1, e.DesiredSize.Width), Math.Max(1, e.DesiredSize.Height))));
+        }
         e.UpdateLayout();
         int w = (int)Math.Ceiling(e.ActualWidth), h = (int)Math.Ceiling(e.ActualHeight);
         var dv = new DrawingVisual();
@@ -129,43 +132,56 @@ internal static partial class TestHarness
         int keptDelay = S.CaptureDelay;
         try
         {
-            // ---- where the countdown goes (worked out, so the pointer needn't move)
-            var screen = new RECT(0, 0, 1920, 1080);
-            void Near(string name, int px, int py, RECT sc, double scale, Func<int, int, bool> want)
+            // ---- where the countdown goes (worked out, so the pointer needn't move): a 420 x 260 box
+            var screen = new RECT(0, 0, 1920, 1040);                  // the work area: no taskbar
+            void At(string name, int px, int py, RECT sc, double scale, bool was, bool want)
             {
-                var (x, y) = LevelOsd.NearPointer(new POINT(px, py), sc, 120, 90, scale);
-                bool onScreen = x >= sc.Left && y >= sc.Top && x + 120 <= sc.Right && y + 90 <= sc.Bottom;
-                bool clear = px < x || px >= x + 120 || py < y || py >= y + 90;          // never under the pointer
-                c.Check("countdown place: " + name, want(x, y) && onScreen && clear, $"{x},{y}");
+                var (x, y, bottom) = LevelOsd.CountdownPlace(new POINT(px, py), sc, 420, 260, scale, was);
+                bool middle = Math.Abs(x + 210 - (sc.Left + sc.Right) / 2) <= 1;
+                bool side = bottom ? sc.Bottom - (y + 260) == (int)(36 * scale) : y - sc.Top == (int)(36 * scale);
+                c.Check("countdown place: " + name, bottom == want && middle && side, $"{x},{y} {(bottom ? "bottom" : "top")}");
             }
-            Near("middle: above and to the left", 960, 540, screen, 1, (x, y) => x + 120 <= 960 - 18 && y + 90 <= 540 - 18);
-            Near("top-left corner: below and to the right", 40, 40, screen, 1, (x, y) => x >= 40 + 30 && y >= 40 + 30);
-            Near("bottom-right corner: above and to the left", 1915, 1075, screen, 1, (x, y) => x + 120 <= 1915 && y + 90 <= 1075);
-            Near("left edge: to the right, above", 10, 600, screen, 1, (x, y) => x >= 40 && y + 90 <= 600 - 18);
-            Near("top edge: below, to the left", 900, 20, screen, 1, (x, y) => x + 120 <= 900 - 18 && y >= 50);
-            Near("second screen's left edge: stays on it", 1925, 500, new RECT(1920, 0, 3840, 1080), 1, (x, y) => x >= 1920 + 30);
-            Near("150% scale: a bigger gap", 960, 540, screen, 1.5, (x, y) => x + 120 <= 960 - 27 && y + 90 <= 540 - 27);
+            At("top center to start with", 960, 700, screen, 1, false, false);
+            At("the pointer far to the side at the top: stays", 100, 100, screen, 1, false, false);
+            At("the pointer comes up toward it: to the bottom", 960, 440, screen, 1, false, true);
+            At("the pointer comes from the left: to the bottom", 640, 150, screen, 1, false, true);
+            At("the pointer on it: to the bottom", 960, 150, screen, 1, false, true);
+            At("it stays at the bottom while the pointer leaves", 300, 500, screen, 1, true, true);
+            At("the pointer comes down toward it: back to the top", 960, 640, screen, 1, true, false);
+            At("on the second screen: that screen's top center", 2880, 800, new RECT(1920, 0, 3840, 1040), 1, false, false);
+            // A low screen where both places are near the pointer: one move, then it stays put
+            var lowScreen = new RECT(0, 0, 1366, 640);
+            bool side1 = LevelOsd.CountdownPlace(new POINT(683, 318), lowScreen, 420, 260, 1, false).Bottom, side2 = LevelOsd.CountdownPlace(new POINT(683, 318), lowScreen, 420, 260, 1, side1).Bottom;
+            c.Check("countdown place: no jumping back and forth on a low screen", side1 == side2, $"{side1} then {side2}");
 
             // ---- the countdown itself (cloaked: Windows doesn't draw it)
             var osd = new LevelOsd();
             SetDwmInt(osd.Hwnd, DWMWA_CLOAK, 1);
             SetField(app, "osd", osd);
             var text = Find<TextBlock>(osd.Content).ToList();
-            osd.ShowNearPointer("3", "DELAY ACTIVE", 5, alert: true);
+            osd.ShowCountdown("3", "DELAY ACTIVE", 5);
             Pump(120);
             GetWindowRect(osd.Hwnd, out var r);
             var cur = Monitors.Cursor();
             var mon = Monitors.FromPoint(cur);
-            var (ex, ey) = LevelOsd.NearPointer(cur, mon.Bounds, r.Width, r.Height, mon.Scale);
-            c.Check("countdown is next to the pointer", Math.Abs(r.Left - ex) <= 2 && Math.Abs(r.Top - ey) <= 2, $"at {r.Left},{r.Top}, expected {ex},{ey}");
+            var (ex, ey, _) = LevelOsd.CountdownPlace(cur, mon.Work, r.Width, r.Height, mon.Scale, false);
+            c.Check("countdown is where it should be on the pointer's screen", Math.Abs(r.Left - ex) <= 2 && Math.Abs(r.Top - ey) <= 2, $"at {r.Left},{r.Top}, expected {ex},{ey}");
+            c.Check("countdown is a large box", r.Width >= 420 * mon.Scale && r.Height >= 280 * mon.Scale, $"{r.Width}x{r.Height} at {mon.Scale:0.##}x");
+            // While it's shown it keeps moving to where it belongs (here as if it had been at the bottom)
+            SetField(osd, "atBottom", true);
+            Pump(80);
+            GetWindowRect(osd.Hwnd, out var r2);
+            cur = Monitors.Cursor();
+            var (_, by, _) = LevelOsd.CountdownPlace(cur, mon.Work, r2.Width, r2.Height, mon.Scale, true);
+            c.Check("countdown moves to its other place while shown", Math.Abs(r2.Top - by) <= 2, $"at {r2.Left},{r2.Top}, expected top {by}");
             long style = GetWindowLongPtr(osd.Hwnd, GWL_EXSTYLE).ToInt64();
             c.Check("countdown is click-through and never takes the focus", (style & WS_EX_TRANSPARENT) != 0 && (style & WS_EX_NOACTIVATE) != 0);
             bool Red(TextBlock t) => t.Foreground == LevelOsd.AlertBrush;
             c.Check("countdown is the number and DELAY ACTIVE, both red and bold, the number big",
                 text[0].Text == "3" && text[1].Text == "DELAY ACTIVE" && Red(text[0]) && Red(text[1])
-                && text[0].FontWeight == FontWeights.Bold && text[1].FontWeight == FontWeights.Bold && text[0].FontSize >= 36 && text[1].FontSize >= 18,
+                && text[0].FontWeight == FontWeights.Bold && text[1].FontWeight == FontWeights.Bold && text[0].FontSize >= 100 && text[1].FontSize >= 30,
                 $"{text[0].FontSize} / {text[1].FontSize}");
-            Snap((FrameworkElement)osd.Content, outBase + "-countdown.png", 600, Brushes.SteelBlue);
+            Snap((FrameworkElement)osd.Content, outBase + "-countdown.png", 800, Brushes.SteelBlue);
             osd.ShowMessage("2.0×", null, mon);
             Pump(80);
             GetWindowRect(osd.Hwnd, out r);
@@ -191,7 +207,8 @@ internal static partial class TestHarness
             Start(null, "Region");                               // the region shortcut, pressed during the countdown
             Pump(250);
             c.Check("another capture stops the countdown (said in white, not red)", text[0].Text == "Canceled" && text[1].Text == "No picture was taken"
-                && text[0].Foreground == Brushes.White && text[0].FontSize == 20, text[0].Text);
+                && text[0].Foreground == Brushes.White, text[0].Text);
+            Snap((FrameworkElement)osd.Content, outBase + "-canceled.png", 800, Brushes.SteelBlue);
             c.Check("not busy after stopping", !(bool)busy.GetValue(app)! && Field<object>(app, "countdown") == null);
             Pump(2300);
             c.Check("nothing was captured", ran == 0, $"{ran}");
@@ -337,7 +354,7 @@ internal static partial class TestHarness
         string url = LogReport.IssueUrl();
         string body = Uri.UnescapeDataString(url[(url.IndexOf("body=") + 5)..]);
         c.Check("Report a problem opens GitHub's form with the version and Windows", url.StartsWith(Updates.IssuesUrl + "/new?body=")
-            && body.Contains(Updates.CurrentText) && body.Contains("Windows") && Clean(body));
+            && body.Contains(Updates.CurrentText) && body.Contains("Windows") && Clean(body) && !body.Contains("Save logs"));
 
         // ---- the Problems and logs page (built, not shown)
         var sw = new SettingsWindow(app);
@@ -348,6 +365,9 @@ internal static partial class TestHarness
             buttons.Contains("Save logs…") && buttons.Contains("Report a problem…") && buttons.Contains("Open folder"), string.Join(", ", buttons));
         var texts = Find<TextBlock>(page).Select(t => t.Text).ToList();
         c.Check("it says what the logs leave out", texts.Any(t => t.Contains("Window titles and what's in your pictures")));
+        var said = texts.Concat(Find<Button>(page).Select(b => b.ToolTip as string ?? "")).ToList();
+        c.Check("nothing on it suggests sending the file to anyone", !said.Any(t => Regex.IsMatch(t, @"\b(send|sent|attach\w*|share)\b", RegexOptions.IgnoreCase)),
+            string.Join(" | ", said.Where(t => Regex.IsMatch(t, @"\b(send|sent|attach\w*|share)\b", RegexOptions.IgnoreCase))));
         Snap(page, outBase + "-page.png", 760);
         sw.GoTo("About");
         var about = (FrameworkElement)Field<ScrollViewer>(sw, "scroller")!.Content;

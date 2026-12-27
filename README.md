@@ -88,8 +88,9 @@ described step by step in `ScrollCapture.log` in the settings folder; turn on Se
 the last scrolling capture to also keep the pictures it took, for troubleshooting.
 An optional delay (1, 2, 3, 5 or 10 seconds) is in the menu, to open a menu or hover over something first. While one is
 set, the menu's delay button is red and says so in bold ("3 s delay active"), and blinks once as the menu opens. The
-countdown shows next to the pointer and follows it (above and to the left, where menus and tooltips don't open): the
-seconds left and **DELAY ACTIVE**, in red. The screen dims for the selection only when it ends; press a capture shortcut
+countdown is a large box at the top center of the screen: the seconds left and **DELAY ACTIVE**, in red. When the mouse
+comes toward it, it moves to the bottom center (and back up when the mouse comes there), so it's never in the way; clicks
+go through it, and it isn't in the picture. The screen dims for the selection only when it ends; press a capture shortcut
 again during the countdown to cancel it. The window shortcut can also take the window in front right away,
 and window pictures can be taken as they look on screen or as just the window, leaving out anything in front of it
 (Settings › Capture › Window captures). A camera sound on each capture is optional.
@@ -117,7 +118,8 @@ After a capture, the **save menu** (right) offers:
   copying or cutting out a part of the picture, plus the [picture tools](#the-capture-editor): crop, turn, resize, canvas size, invert and grayscale. The window
   fits the whole toolbar, and Done, Copy and Cancel are always visible.
 * **Open in ▾**: **Ready Zoom and Record editor** first (the picture moves to an editor window of its own and the menu
-  closes; save from there), then picture apps found on this PC (Paint, Paint.NET, Photoshop, GIMP and whatever Windows
+  closes; save from there), then **Ready Zoom and Record viewer** (the picture stays open to look at: see
+  [The viewer](#the-viewer)), then picture apps found on this PC (Paint, Paint.NET, Photoshop, GIMP and whatever Windows
   offers in "Open with" for PNG files) plus any you add. Choose which show in Settings › Capture.
 * **Copy text**: reads the text in the picture with Windows' own offline text recognition.
 * **Hide details** (H): finds the email addresses and phone numbers (and other long numbers, such as card numbers) in
@@ -358,6 +360,16 @@ blackboard.
 | Delete | Removes the selected drawing (or drawings), or every drawing when none is selected |
 | Esc | Closes a list, finishes the text or drops the selection; with none of those, closes |
 
+### The viewer
+**Open in › Ready Zoom and Record viewer** keeps a capture open as a picture to look at while you work. Its window has only
+**Save** (Ctrl+S: to your capture folder), **Save as…** (Ctrl+Shift+S), **Keep on top**, **Minimize** and **Close** along the
+top; the rest is the picture. Keep on top stays as you left it for the next picture. Open as many as you like.
+
+The picture opens at its actual size, or smaller to fit on the screen (a tall scrolling capture opens at its top, wide
+enough to read), and grows and shrinks with the window. The wheel zooms around the pointer, as in the editor (Shift+wheel
+scrolls), double-click switches between all of it and its actual size, and dragging it moves the window, or the picture
+when it's bigger than the window. Closing doesn't ask to save, like a pinned picture.
+
 ### The capture editor
 **Draw on it** and **Open in › Ready Zoom and Record editor** open the picture in an editor laid out like most picture
 editors: a menu bar (**File**, **Edit**, **Tools**, **Picture**, **View**, with every command and its shortcut), a
@@ -460,8 +472,8 @@ releases API and sends nothing about you. The same page links to this repository
 The app keeps a log of what it does and what goes wrong: errors and crashes with their details, warnings, each capture
 and selection (and its delay), and updates; each run starts with the version and Windows. **Settings › Problems and
 logs › Save logs…** puts this copy's version, Windows, screens and capture setup, the app's log, the scrolling capture's
-log and the update logs in one text file, and says where it went; **Report a problem…** also opens GitHub's form for a
-new issue with the version and Windows filled in, to attach the file to. Personal details are masked before anything is
+log and the update logs in one text file: it asks only where to save it, and the page then says where it went. **Report a
+problem…** opens GitHub's form for a new issue with the version and Windows filled in. Personal details are masked before anything is
 written, and again in the saved file: your Windows user name and user folder (`C:\Users\<name>` becomes `%USERPROFILE%`),
 this PC's name, email addresses, IP addresses and coordinates. Window titles and what's in your pictures aren't logged.
 
@@ -475,6 +487,8 @@ this PC's name, email addresses, IP addresses and coordinates. Window titles and
   another app goes the next time Ready Zoom and Record starts; one never saved, after three days).
 * Source: `src\`. Build with `build.cmd` (or `.\build.ps1`), which writes `bin\ReadyZoomAndRecord.exe`. It needs the .NET 10
   SDK to build and the .NET 10 Desktop Runtime to run; `.\build.ps1 -SelfContained` makes a bigger exe that doesn't.
+* The log's masking of personal details has tests (xUnit) in `Tests\`, for what must be masked and what must stay:
+  `dotnet test Tests`. They aren't part of the app's build.
 * `.\release.ps1` makes a release in `dist\<version>\`: the installer (with [Inno Setup 6](https://jrsoftware.org/isinfo.php),
   from `installer\ReadyZoomAndRecord.iss`) and the stand-alone exe, both with .NET included. The version is `<Version>` in
   `ReadyZoomAndRecord.csproj`; tag the release `v<version>` and attach both files.
@@ -492,7 +506,7 @@ this PC's name, email addresses, IP addresses and coordinates. Window titles and
   would cover), `--test-join in.mp4 out.mp4 a1 b1 [a2 b2 …]` (keeps those parts, joined), `--test-mic seconds out`
   (the microphone's level), `--test-icons out [crops]` (hides the desktop icons for a moment and reports what
   changed on screen), `--test-delay out` (the countdown, cancelling it, and the menu's delay button; nothing is shown
-  and no picture is taken), `--test-logs out` (masking, the saved log file and the Problems and logs page).
+  and no picture is taken), `--test-viewer out` (the viewer and its place in Open in; its windows are never shown), `--test-logs out` (masking, the saved log file and the Problems and logs page).
   Each writes its result to a `.txt` next to the output. `READYZOOM_FRAME_DUMP=file.png` makes the CPU live renderer
   save one frame. In Debug builds, `READYZOOM_TEST_VERSION=1.1.9`, `READYZOOM_TEST_API=<url of a release's JSON>` and
   `READYZOOM_TEST_QUICK=1` let the running app find and install an update from a local server within seconds (on a

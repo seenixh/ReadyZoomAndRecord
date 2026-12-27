@@ -10,10 +10,10 @@ using Microsoft.Win32;
 namespace ReadyZoom;
 
 /// <summary>
-/// The logs saved to one text file, to send for a problem to be looked at: what this copy is (its version, Windows, the
+/// The logs saved to one text file, for looking into a problem: what this copy is (its version, Windows, the
 /// screens and how capturing is set up), then the app's log, the scrolling capture's log and the logs of the updates it
-/// installed. Everything in it is masked for personal details (see <see cref="LogPrivacy"/>), so it can be read before
-/// it's sent. (The same report as Ready Radio's Save logs….)
+/// installed. Everything in it is masked for personal details (see <see cref="LogPrivacy"/>), and it can be
+/// read as it is. (The same report as Ready Radio's Save logs….)
 /// </summary>
 internal static class LogReport
 {
@@ -99,7 +99,6 @@ internal static class LogReport
             "**What happened?**\n\n\n" +
             "**What did you expect to happen?**\n\n\n" +
             "**How to make it happen again** (if you know)\n\n\n" +
-            "**Logs**\nIn Ready Zoom and Record: Settings › Problems and logs › Save logs…, then drag the file it saved into this box.\n\n" +
             $"---\nReady Zoom and Record {VersionText} · {WindowsText}";
         return $"{Updates.IssuesUrl}/new?body={Uri.EscapeDataString(body)}";
     }

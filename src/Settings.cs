@@ -120,6 +120,7 @@ internal sealed class AppSettings
     public double PenSize { get; set; } = 5;
     public DrawOptions Draw { get; set; } = new();
     public bool WheelZoom { get; set; } = true;             // the picture editor: the mouse wheel zooms (Shift+wheel scrolls)
+    public bool ViewerOnTop { get; set; } = false;          // the picture viewer: Keep on top, as it was last left
 
     // ---- Live zoom (mode 2) ----
     public double LiveStartZoom { get; set; } = 2.0;

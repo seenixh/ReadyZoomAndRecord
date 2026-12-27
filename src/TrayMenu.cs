@@ -113,7 +113,7 @@ internal sealed class TrayMenu : Window
     static string Short(string hk) { var h = Hotkey.Parse(hk); return h.IsEmpty ? "" : h.ToString(); }
 
     // ---- the capture delay: a button that opens a list of delays. While one is set, it's red and says so in bold
-    // ("3 s delay active"), so a delay that's on isn't missed (and the countdown, next to the pointer, says what's next).
+    // ("3 s delay active"), so a delay that's on isn't missed (and the countdown shows large on the screen).
 
     internal static readonly int[] Delays = [0, 1, 2, 3, 5, 10];        // the same as Settings › Capture › Delay
     static string DelayText(int v) => v == 0 ? "No delay" : $"{v} s delay";

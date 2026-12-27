@@ -823,15 +823,30 @@ internal sealed class CaptureResultWindow : Window, ICaptureTarget
         Close();
     }
 
+    /// <summary>"Open in" › the app's viewer: the picture stays open in a plain window to look at, and this menu closes.</summary>
+    void OpenViewer()
+    {
+        var v = new PictureViewerWindow(app, image, kind, windowTitle);
+        v.Show();
+        v.Activate();
+        Close();
+    }
+
     string FileForApps() => tempPath ??= Output.TempFile(image, kind);
 
-    void ShowOpenIn()
+    void ShowOpenIn() => OpenInMenu().IsOpen = true;
+
+    ContextMenu OpenInMenu()
     {
         var menu = new ContextMenu { PlacementTarget = openIn, Placement = PlacementMode.Bottom };
         var own = new MenuItem { Header = "Ready Zoom and Record editor", ToolTip = "Edit it in a window of its own (this menu closes); save from there" };
         if (app.WindowIcon != null) own.Icon = new Image { Source = app.WindowIcon, Width = 16, Height = 16 };
         own.Click += (_, _) => Run(OpenEditor);
         menu.Items.Add(own);
+        var viewer = new MenuItem { Header = "Ready Zoom and Record viewer", ToolTip = "Keep it open as a picture to look at, in a window of its own (this menu closes)" };
+        if (app.WindowIcon != null) viewer.Icon = new Image { Source = app.WindowIcon, Width = 16, Height = 16 };
+        viewer.Click += (_, _) => Run(OpenViewer);
+        menu.Items.Add(viewer);
         menu.Items.Add(new Separator());
         var apps = EditorApps.Detect(S);
         foreach (var e in apps)
@@ -854,7 +869,7 @@ internal sealed class CaptureResultWindow : Window, ICaptureTarget
         var manage = new MenuItem { Header = "Choose which apps show…" };
         manage.Click += (_, _) => app.ShowSettings("Capture");
         menu.Items.Add(manage);
-        menu.IsOpen = true;
+        return menu;
     }
 
     void AddApp()

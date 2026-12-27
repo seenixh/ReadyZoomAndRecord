@@ -1222,7 +1222,7 @@ internal sealed class SettingsWindow : Window
     FrameworkElement BuildLogs()
     {
         var p = Page("Problems and logs", "Ready Zoom and Record keeps a log of what it does and what goes wrong: errors and crashes with their details, " +
-            "warnings, and updates. To have a problem looked at, save the logs in one file and send it, or report the problem on GitHub with the file attached.");
+            "warnings, and updates. Save logs puts them in one text file, wherever you choose.");
         var saved = Secondary(new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) });
         void ShowSaved()
         {
@@ -1231,44 +1231,28 @@ internal sealed class SettingsWindow : Window
         }
         ShowSaved();
 
-        var save = new Button { Content = "Save logs…", ToolTip = "Saves the logs, with this copy's version and Windows, in one text file to send" };
+        var save = new Button { Content = "Save logs…", ToolTip = "Choose where to save the logs, with this copy's version and Windows, as one text file" };
         if (TryFindResource("AccentButtonStyle") is Style accent) save.Style = accent;
-        save.Click += (_, _) =>
-        {
-            if (SaveLogs() is not { } path) return;
-            ShowSaved();
-            if (MessageBox.Show(this, $"The logs are saved in one file.\n\nIt's here: {path}\n\nSend it to whoever is looking into the problem, or attach " +
-                    "it to a report on GitHub. Open it first if you'd like to see what's in it: your personal details are masked.\n\nShow the file in its folder?",
-                    "Logs saved", MessageBoxButton.YesNo, MessageBoxImage.Information) == MessageBoxResult.Yes)
-                ShowInFolder(path);
-        };
-        var report = new Button { Content = "Report a problem…", ToolTip = "Saves the logs, then opens GitHub's form for a new issue, to attach them to" };
-        report.Click += (_, _) =>
-        {
-            if (SaveLogs() is not { } path) return;
-            ShowSaved();
-            OpenUrl(LogReport.IssueUrl());
-            if (MessageBox.Show(this, $"The logs are saved in one file.\n\nIt's here: {path}\n\nGitHub's form for a new issue is opening in your browser " +
-                    "(posting needs a free GitHub account). Say what happened, then drag the file into the form's box to attach it.\n\nShow the file in its folder?",
-                    "Report a problem", MessageBoxButton.YesNo, MessageBoxImage.Information) == MessageBoxResult.Yes)
-                ShowInFolder(path);
-        };
+        // Only the question where to save it; the page then says where it went (no message after it)
+        save.Click += (_, _) => { if (SaveLogs()) ShowSaved(); };
+        var report = new Button { Content = "Report a problem…", ToolTip = "Opens GitHub's form for a new issue in your browser" };
+        report.Click += (_, _) => OpenUrl(LogReport.IssueUrl());
         var folder = new Button { Content = "Open folder", ToolTip = Log.FilePath };
         folder.Click += (_, _) => ShowInFolder(Log.FilePath);
         p.Children.Add(Card(
-            Row("Save logs", "The logs, with this copy's version, Windows and screens, in one text file to send.", save, saved),
-            Row("Report a problem", "Saves the logs, then opens GitHub's form for a new issue to attach them to (posting needs a free GitHub account).", report),
+            Row("Save logs", "The logs, with this copy's version, Windows and screens, in one text file.", save, saved),
+            Row("Report a problem", "Opens GitHub's form for a new issue in your browser, with the version and Windows filled in (posting needs a free GitHub account).", report),
             Row("The log folder", "Where the app writes its log, ReadyZoomAndRecord.log (next to its settings).", folder)));
 
         p.Children.Add(Heading("What the logs leave out"));
         p.Children.Add(Card(Row("Your personal details are masked", "Before anything is written: your Windows user name and user folder, this PC's name, " +
             "email addresses, IP addresses and coordinates. Window titles and what's in your pictures and recordings aren't logged. The file saved is plain " +
-            "text, so you can read it before you send it. It can name files you saved, which some problems are about.", null)));
+            "text, so you can read what's in it. It can name files you saved, which some problems are about.", null)));
         return p;
     }
 
-    /// <summary>Asks where, and saves the logs there in one file; null when canceled or it couldn't be saved.</summary>
-    string? SaveLogs()
+    /// <summary>Asks where, and saves the logs there in one file; false when canceled or it couldn't be saved.</summary>
+    bool SaveLogs()
     {
         var dialog = new Microsoft.Win32.SaveFileDialog
         {
@@ -1277,7 +1261,7 @@ internal sealed class SettingsWindow : Window
             FileName = LogReport.FileName,
             InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
         };
-        if (dialog.ShowDialog(this) != true) return null;
+        if (dialog.ShowDialog(this) != true) return false;
         try
         {
             LogReport.Save(dialog.FileName, S);
@@ -1286,10 +1270,11 @@ internal sealed class SettingsWindow : Window
         {
             Log.Error("save logs", ex);
             MessageBox.Show(this, "The logs couldn't be saved there: " + ex.Message, "Ready Zoom and Record", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return null;
+            return false;
         }
-        Log.Info("The logs were saved to a file, to send");
-        return savedLogs = dialog.FileName;
+        Log.Info("The logs were saved to a file");
+        savedLogs = dialog.FileName;
+        return true;
     }
 
     static void ShowInFolder(string path)
@@ -1309,7 +1294,7 @@ internal sealed class SettingsWindow : Window
             LinkRow("Source code and releases", "github.com/seenixh/ReadyZoomAndRecord", Updates.ProjectUrl),
             Row("Updates", app.AvailableUpdate is { } u && u.Version > Updates.Current ? $"Version {u.VersionText} is available." : "Look for a newer version.",
                 GoButton("Updates")),
-            Row("Problems and logs", "Save the logs in one file to send, or report a problem.", GoButton("Problems and logs"))));
+            Row("Problems and logs", "Save the logs in one file, or report a problem.", GoButton("Problems and logs"))));
         p.Children.Add(Heading("Shortcuts right now"));
         p.Children.Add(Card(KeyTable(new[]
         {

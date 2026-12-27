@@ -43,6 +43,7 @@ internal static partial class TestHarness
                 "--test-fitgif" => FitGif(args),
                 "--test-delay" => DelayTest(args),
                 "--test-logs" => LogsTest(args),
+                "--test-viewer" => ViewerTest(args),
                 _ => 2,
             };
         }

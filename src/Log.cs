@@ -7,7 +7,7 @@ namespace ReadyZoom;
 /// The app's log, ReadyZoomAndRecord.log in the settings folder: what it does and what goes wrong (errors and crashes with
 /// their details, and warnings), each run starting with the version and Windows. Personal details are masked before
 /// anything is written (see <see cref="LogPrivacy"/>). Over 1 MB, the log becomes ReadyZoomAndRecord.log.old and a new one
-/// starts. Settings › Problems and logs saves both in one file to send (see <see cref="LogReport"/>).
+/// starts. Settings › Problems and logs saves both in one file (see <see cref="LogReport"/>).
 /// </summary>
 internal static class Log
 {

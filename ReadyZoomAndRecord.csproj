@@ -23,7 +23,7 @@
     <Copyright>seenixh</Copyright>
     <AssemblyTitle>Ready Zoom and Record</AssemblyTitle>
     <Description>Screen zoom, capture, recording and drawing for Windows</Description>
-    <Version>1.8.0</Version>
+    <Version>1.9.0</Version>
 
     <!-- The Magnification API is not available to 32-bit processes on 64-bit Windows. -->
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
@@ -37,6 +37,8 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <!-- Compiler output goes to out\; bin\ holds only the finished ReadyZoomAndRecord.exe. -->
     <BaseOutputPath>out\</BaseOutputPath>
+    <!-- The masking tests (Tests\) are a project of their own, not part of the app. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);Tests\**</DefaultItemExcludes>
 
     <!-- WPF0001: Window.ThemeMode (the Windows 11 Fluent look) is still marked experimental. -->
     <NoWarn>$(NoWarn);WPF0001;WFO0003</NoWarn>

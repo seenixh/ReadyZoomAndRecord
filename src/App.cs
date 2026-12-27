@@ -642,17 +642,17 @@ internal sealed class App : Application
                 countdown = cd;
                 try
                 {
-                    // Next to the pointer, in red, so it's seen wherever one is looking (dragging before the screen dims
-                    // for the selection does nothing)
+                    // A large red box at the top of the screen, so it isn't missed (dragging before the screen dims for the
+                    // selection does nothing); it moves to the other side when the pointer comes toward it
                     for (int n = wait; n > 0; n--)
                     {
-                        osd?.ShowNearPointer(n.ToString(), "DELAY ACTIVE", 1.2, alert: true);
+                        osd?.ShowCountdown(n.ToString(), "DELAY ACTIVE", 1.2);
                         await Task.Delay(1000, cd.Token);
                     }
                 }
                 catch (OperationCanceledException)
                 {
-                    osd?.ShowNearPointer("Canceled", "No picture was taken", 1.0);
+                    osd?.ShowCountdown("Canceled", "No picture was taken", 1.0, alert: false);
                     Log.Info("Capture: canceled during the countdown");
                     return;
                 }

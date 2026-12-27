@@ -9,9 +9,9 @@ using static ReadyZoom.Native;
 
 namespace ReadyZoom;
 
-/// <summary>The small zoom-level badge shown during live zoom, and the capture delay's countdown (next to the pointer, and
-/// following it). Click-through, never takes focus, and kept out of the magnified picture (and out of screenshots) so it
-/// is never zoomed or captured itself.</summary>
+/// <summary>The small zoom-level badge shown during live zoom, and the capture delay's countdown (a large box at the top of
+/// the screen, or at the bottom while the pointer is near the top). Click-through, never takes focus, and kept out of the
+/// magnified picture (and out of screenshots) so it is never zoomed or captured itself.</summary>
 internal sealed class LevelOsd : Window
 {
     readonly TextBlock text = new() { Foreground = Brushes.White, FontSize = 20, FontWeight = FontWeights.SemiBold };
@@ -21,9 +21,10 @@ internal sealed class LevelOsd : Window
     internal static readonly Brush AlertBrush = Frozen(new SolidColorBrush(Color.FromRgb(0xFF, 0x4D, 0x4D)));
     static Brush Frozen(Brush b) { b.Freeze(); return b; }
     readonly DispatcherTimer timer = new();
-    // Near the pointer: moved with it while shown
-    readonly DispatcherTimer follow = new() { Interval = TimeSpan.FromMilliseconds(15) };
-    bool nearPointer;
+    readonly Border frame;
+    // The countdown box: keeps out of the pointer's way while shown
+    readonly DispatcherTimer dodge = new() { Interval = TimeSpan.FromMilliseconds(15) };
+    bool countdown, atBottom;
     MonitorInfo? monitor;
     public IntPtr Hwnd { get; }
 
@@ -47,12 +48,14 @@ internal sealed class LevelOsd : Window
         sub.TextAlignment = TextAlignment.Center;
         stack.Children.Add(text);
         stack.Children.Add(sub);
-        Content = new Border
+        Content = frame = new Border
         {
             Background = new SolidColorBrush(Color.FromArgb(0xE8, 0x1C, 0x1C, 0x21)),
             BorderBrush = new SolidColorBrush(Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF)), BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12), Padding = new Thickness(18, 8, 18, 9), Child = stack,
+            Child = stack,
         };
+
+        Badge();
 
         Hwnd = new WindowInteropHelper(this).EnsureHandle();
         AddExStyle(Hwnd, WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
@@ -64,10 +67,10 @@ internal sealed class LevelOsd : Window
         {
             timer.Stop();
             var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(300));
-            fade.Completed += (_, _) => { if (Opacity < 0.05) { Hide(); follow.Stop(); LiveZoom.OsdAbove = IntPtr.Zero; } };
+            fade.Completed += (_, _) => { if (Opacity < 0.05) { Hide(); dodge.Stop(); LiveZoom.OsdAbove = IntPtr.Zero; } };
             BeginAnimation(OpacityProperty, fade);
         };
-        follow.Tick += (_, _) => { if (IsVisible && nearPointer) Place(); else follow.Stop(); };
+        dodge.Tick += (_, _) => { if (IsVisible && countdown) Place(); else dodge.Stop(); };
     }
 
     IntPtr Hook(IntPtr h, int msg, IntPtr wp, IntPtr lp, ref bool handled)
@@ -79,36 +82,35 @@ internal sealed class LevelOsd : Window
 
     public void ShowMessage(string big, string? small, MonitorInfo mon, double seconds = 1.1)
     {
-        nearPointer = false;
-        follow.Stop();
-        Plain();
+        countdown = false;
+        dodge.Stop();
+        Badge();
         Show(big, small, mon, seconds);
     }
 
     /// <summary>
-    /// Next to the pointer, and following it while shown: above and to the left of it, where menus and tooltips don't
-    /// open (below or to the right when there's no room). <paramref name="alert"/>: the capture delay's countdown, in
-    /// red, the number big and the line under it bold and large ("DELAY ACTIVE").
+    /// The capture delay's countdown: a large box at the top center of the screen the pointer is on, the seconds very big
+    /// and the line under them bold, both red. When the pointer comes toward it, it moves to the bottom center (and back
+    /// up when the pointer comes there). <paramref name="alert"/> false: a last word in white ("Canceled").
     /// </summary>
-    public void ShowNearPointer(string big, string? small, double seconds, bool alert = false)
+    public void ShowCountdown(string big, string small, double seconds, bool alert = true)
     {
-        nearPointer = true;
-        if (alert)
-        {
-            text.Foreground = sub.Foreground = AlertBrush;
-            text.FontSize = 40;
-            text.FontWeight = FontWeights.Bold;
-            sub.FontSize = 20;
-            sub.FontWeight = FontWeights.Bold;
-            sub.Margin = new Thickness(0, -2, 0, 0);
-        }
-        else Plain();
+        if (!countdown || !IsVisible) atBottom = false;          // each countdown starts at the top
+        countdown = true;
+        text.Foreground = alert ? AlertBrush : Brushes.White;
+        sub.Foreground = alert ? AlertBrush : SubBrush;
+        text.FontSize = alert ? 170 : 64;
+        text.FontWeight = sub.FontWeight = FontWeights.Bold;
+        sub.FontSize = alert ? 46 : 28;
+        sub.Margin = new Thickness(0, alert ? -14 : 4, 0, 0);
+        frame.Padding = new Thickness(64, alert ? 2 : 34, 64, alert ? 32 : 40);
+        frame.CornerRadius = new CornerRadius(24);
         Show(big, small, Monitors.FromCursor(), seconds);
-        follow.Start();
+        dodge.Start();
     }
 
     // The zoom level badge's look
-    void Plain()
+    void Badge()
     {
         text.Foreground = Brushes.White;
         text.FontSize = 20;
@@ -117,6 +119,8 @@ internal sealed class LevelOsd : Window
         sub.FontSize = 12;
         sub.FontWeight = FontWeights.Normal;
         sub.Margin = new Thickness(0, 2, 0, 0);
+        frame.Padding = new Thickness(18, 8, 18, 9);
+        frame.CornerRadius = new CornerRadius(12);
     }
 
     void Show(string big, string? small, MonitorInfo mon, double seconds)
@@ -140,7 +144,7 @@ internal sealed class LevelOsd : Window
     void Place()
     {
         if (monitor == null || !IsVisible) return;
-        if (nearPointer) { PlaceNearPointer(); return; }
+        if (countdown) { PlaceCountdown(); return; }
         GetWindowRect(Hwnd, out var r);
         var b = monitor.Bounds;
         int x = b.Left + (b.Width - r.Width) / 2;
@@ -148,34 +152,41 @@ internal sealed class LevelOsd : Window
         SetWindowPos(Hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
-    void PlaceNearPointer()
+    void PlaceCountdown()
     {
         var p = Monitors.Cursor();
         var m = Monitors.FromPoint(p);
+        if (m.Handle != monitor!.Handle) { monitor = m; atBottom = false; }       // it goes along to the screen being used
         GetWindowRect(Hwnd, out var r);
-        var (x, y) = NearPointer(p, m.Bounds, r.Width, r.Height, m.Scale);
+        (int x, int y, atBottom) = CountdownPlace(p, m.Work, r.Width, r.Height, m.Scale, atBottom);
         if (x == r.Left && y == r.Top) return;
         SetWindowPos(Hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
     /// <summary>
-    /// Where a w × h box goes next to the pointer at <paramref name="p"/> on a screen: above and to the left of it, or
-    /// below or to the right where there's no room (far enough to clear the pointer itself), always on that screen.
+    /// Where the w × h countdown box goes on a screen (without the taskbar): its top center, or its bottom center. It
+    /// changes sides when the pointer at <paramref name="p"/> comes near it, as long as the other side is farther away
+    /// from the pointer (on a low screen both can be near, and it mustn't jump back and forth).
     /// </summary>
-    internal static (int X, int Y) NearPointer(POINT p, RECT screen, int w, int h, double scale)
+    internal static (int X, int Y, bool Bottom) CountdownPlace(POINT p, RECT screen, int w, int h, double scale, bool bottom)
     {
-        int gap = (int)(18 * scale), clear = (int)(30 * scale);
-        int x = p.X - gap - w, y = p.Y - gap - h;
-        if (x < screen.Left) x = p.X + clear;
-        if (y < screen.Top) y = p.Y + clear;
-        x = Math.Clamp(x, screen.Left, Math.Max(screen.Left, screen.Right - w));
-        y = Math.Clamp(y, screen.Top, Math.Max(screen.Top, screen.Bottom - h));
-        return (x, y);
+        int edge = (int)(36 * scale), near = (int)(170 * scale);
+        int x = screen.Left + (screen.Width - w) / 2;
+        int top = screen.Top + edge, low = Math.Max(top, screen.Bottom - edge - h);
+        double Away(int y)
+        {
+            double dx = Math.Max(0, Math.Max(x - p.X, p.X - (x + w))), dy = Math.Max(0, Math.Max(y - p.Y, p.Y - (y + h)));
+            return Math.Sqrt(dx * dx + dy * dy);
+        }
+        double here = Away(bottom ? low : top), there = Away(bottom ? top : low);
+        if (here < near && there > here) bottom = !bottom;
+        return (x, bottom ? low : top, bottom);
     }
 
     public void HideNow()
     {
-        follow.Stop();
+        dodge.Stop();
+        countdown = false;
         timer.Stop();
         BeginAnimation(OpacityProperty, null);
         Hide();
